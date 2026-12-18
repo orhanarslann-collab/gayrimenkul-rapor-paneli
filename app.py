@@ -995,7 +995,7 @@ with tab_kfe:
                     title=f"{ana_seri} Yıllık % Değişim — {mod_aciklama}",
                     labels={"Yıllık Değişim (%)": "Yıllık Değişim (%)", kfe_x: "Dönem"},
                     color="Yıllık Değişim (%)",
-                    color_continuous_scale="Blues"
+                    color_continuous_scale="RdYlGn"
                 )
                 fig_kfe_yoy.update_layout(template="plotly_white", height=350, margin=dict(l=20, r=20, t=40, b=20))
                 st.plotly_chart(fig_kfe_yoy, use_container_width=True)
