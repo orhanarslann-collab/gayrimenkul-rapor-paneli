@@ -44,6 +44,31 @@ NUMERIC_COLS_IL = [
     "Toplam İşyeri", "Ruhsat", "İskân"
 ]
 
+# --- 81 İl -> KFE Bölge Kodu Eşleşmesi ---
+IL_TO_BOLGE = {
+    "Adana": "TR62", "Adıyaman": "TRC", "Afyonkarahisar": "TR33", "Ağrı": "TRA",
+    "Aksaray": "TR7", "Amasya": "TR8", "Ankara": "TR51", "Antalya": "TR61",
+    "Ardahan": "TRA", "Artvin": "TR9", "Aydın": "TR32", "Balıkesir": "TR22",
+    "Bartın": "TR8", "Batman": "TRC", "Bayburt": "TRA", "Bilecik": "TR41",
+    "Bingöl": "TRB", "Bitlis": "TRB", "Bolu": "TR42", "Burdur": "TR61",
+    "Bursa": "TR41", "Çanakkale": "TR22", "Çankırı": "TR8", "Çorum": "TR8",
+    "Denizli": "TR32", "Diyarbakır": "TRC", "Düzce": "TR42", "Edirne": "TR21",
+    "Elazığ": "TRB", "Erzincan": "TRA", "Erzurum": "TRA", "Eskişehir": "TR41",
+    "Gaziantep": "TRC", "Giresun": "TR9", "Gümüşhane": "TR9", "Hakkari": "TRB",
+    "Hatay": "TR63", "Iğdır": "TRA", "Isparta": "TR61", "İstanbul": "TR10",
+    "İzmir": "TR31", "Kahramanmaraş": "TR63", "Karabük": "TR8", "Karaman": "TR52",
+    "Kars": "TRA", "Kastamonu": "TR8", "Kayseri": "TR7", "Kırıkkale": "TR7",
+    "Kırklareli": "TR21", "Kırşehir": "TR7", "Kilis": "TRC", "Kocaeli": "TR42",
+    "Konya": "TR52", "Kütahya": "TR33", "Malatya": "TRB", "Manisa": "TR33",
+    "Mardin": "TRC", "Mersin": "TR62", "Muğla": "TR32", "Muş": "TRB",
+    "Nevşehir": "TR7", "Niğde": "TR7", "Ordu": "TR9", "Osmaniye": "TR63",
+    "Rize": "TR9", "Sakarya": "TR42", "Samsun": "TR8", "Siirt": "TRC",
+    "Sinop": "TR8", "Sivas": "TR7", "Şanlıurfa": "TRC", "Şırnak": "TRC",
+    "Tekirdağ": "TR21", "Tokat": "TR8", "Trabzon": "TR9", "Tunceli": "TRB",
+    "Uşak": "TR33", "Van": "TRB", "Yalova": "TR42", "Yozgat": "TR7",
+    "Zonguldak": "TR8"
+}
+
 AY_SIRASI = [
     "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
     "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"
@@ -99,7 +124,6 @@ def normalize_ay_column(df):
     return df
 
 def clean_number(series, zero_as_nan=False):
-    """Eksik değerleri NaN döndürür; böylece grafiklerde 0 gibi çizilmez."""
     def convert(val):
         if pd.isna(val):
             return np.nan
@@ -132,11 +156,24 @@ def clean_number(series, zero_as_nan=False):
     return series.apply(convert)
 
 def find_col_by_keywords(columns, include_keywords, exclude_keywords=None):
-    """Sütun listesinde anahtar kelimelere göre en uygun sütunu bulur."""
     exclude_keywords = exclude_keywords or []
     for col in columns:
         cl = col.translate(TR_MAP_REPLACE).lower()
         if all(k in cl for k in include_keywords) and not any(ek in cl for ek in exclude_keywords):
+            return col
+    return None
+
+def match_col_for_bolge(bolge_kodu, available_cols):
+    """Bölge koduna (ör. TR10, TR7, TRA) karşılık gelen KFE sütununu bulur."""
+    b_low = bolge_kodu.lower()
+    # 1. Tam eşleşme
+    for col in available_cols:
+        if col.strip().lower() == b_low:
+            return col
+    # 2. Başlangıç / içerme eşleşmesi (ör. 'TR10 - İstanbul' veya 'TR7 (Kayseri...)')
+    for col in available_cols:
+        cl = col.strip().lower()
+        if cl.startswith(b_low + " ") or cl.startswith(b_low + "-") or cl.startswith(b_low + "_") or f"({b_low})" in cl:
             return col
     return None
 
@@ -288,7 +325,6 @@ def get_filtered_series_il(df, ipotek_secim, el_secim):
     return df[valid_cols].sum(axis=1, min_count=1)
 
 def rebase_100(series):
-    """Serinin ilk geçerli (NaN olmayan) değerini 100 kabul ederek normalize eder."""
     valid = series.dropna()
     if valid.empty or valid.iloc[0] == 0:
         return series
@@ -818,14 +854,17 @@ with tab_kfe:
     if df_kfe.empty or not kfe_num_cols:
         st.info("Konut Fiyat Endeksi sekmesinde gösterilecek sayısal veri bulunamadı.")
     else:
-        # Otomatik makro sütun algılama
+        # Otomatik makro sütun algılama (KKTC için öncelikli olarak 'KKTC Tüfe 2010')
         def_tufe = find_col_by_keywords(kfe_num_cols, ["tufe"], ["ito", "kktc", "us", "abd"])
         def_ito = find_col_by_keywords(kfe_num_cols, ["ito"])
-        def_kktc = find_col_by_keywords(kfe_num_cols, ["kktc"])
+        def_kktc = (
+            find_col_by_keywords(kfe_num_cols, ["kktc", "tufe", "2010"])
+            or find_col_by_keywords(kfe_num_cols, ["kktc", "2010"])
+            or find_col_by_keywords(kfe_num_cols, ["kktc"])
+        )
         def_usd = find_col_by_keywords(kfe_num_cols, ["usd"]) or find_col_by_keywords(kfe_num_cols, ["dolar"])
         def_us_cpi = find_col_by_keywords(kfe_num_cols, ["cpi"]) or find_col_by_keywords(kfe_num_cols, ["us", "tufe"])
 
-        # Makro ayarlar (Gerekirse elle değiştirmek için)
         secenekler_yok = ["Yok"] + kfe_num_cols
         def idx_of(name):
             return secenekler_yok.index(name) if (name in secenekler_yok) else 0
@@ -841,14 +880,13 @@ with tab_kfe:
         makro_set = {c for c in [col_tufe, col_ito, col_kktc, col_usd, col_us_cpi] if c != "Yok"}
         kfe_seri_adaylari = [c for c in kfe_num_cols if c not in makro_set] or kfe_num_cols
 
-        # --- Hesaplama Modu Seçimi ---
         kfe_mod = st.radio(
             "Endeks Hesaplama Bazı",
             [
                 "Nominal (TL)",
                 "Reel (TÜFE)",
                 "Reel (İTO TÜFE)",
-                "Reel (KKTC TÜFE)",
+                "Reel (KKTC TÜFE 2010)",
                 "Nominal (USD Bazlı)",
                 "Reel (USD Bazlı • US CPI)",
             ],
@@ -856,7 +894,6 @@ with tab_kfe:
             horizontal=True
         )
 
-        # Dönüştürülmüş KFE tablosunu hesapla (Eksik değerler NaN kalır)
         df_calc = df_kfe.copy()
         mod_aciklama = kfe_mod
         for s_col in kfe_seri_adaylari:
@@ -867,7 +904,7 @@ with tab_kfe:
                 df_calc[s_col] = rebase_100(raw_s / df_kfe[col_tufe].replace(0, np.nan))
             elif kfe_mod == "Reel (İTO TÜFE)" and col_ito != "Yok":
                 df_calc[s_col] = rebase_100(raw_s / df_kfe[col_ito].replace(0, np.nan))
-            elif kfe_mod == "Reel (KKTC TÜFE)" and col_kktc != "Yok":
+            elif kfe_mod == "Reel (KKTC TÜFE 2010)" and col_kktc != "Yok":
                 df_calc[s_col] = rebase_100(raw_s / df_kfe[col_kktc].replace(0, np.nan))
             elif kfe_mod == "Nominal (USD Bazlı)" and col_usd != "Yok":
                 df_calc[s_col] = rebase_100(raw_s / df_kfe[col_usd].replace(0, np.nan))
@@ -880,15 +917,13 @@ with tab_kfe:
         if df_calc[kfe_seri_adaylari].isna().all().all():
             st.warning(f"**{kfe_mod}** hesabı için gerekli enflasyon/kur sütunu eşleşmedi. Yukarıdaki **⚙️ Enflasyon & Kur Sütun Ayarları** bölümünden ilgili sütunu seçebilirsiniz.")
 
-        # Seri seçimi
         secilen_kfe_seriler = st.multiselect(
             "Karşılaştırılacak Endeks / Bölge / İl Serileri",
             options=kfe_seri_adaylari,
             default=kfe_seri_adaylari[:4],
-            placeholder="Seri seçin (ör. Türkiye, İstanbul, Ankara, İzmir)"
+            placeholder="Seri seçin (ör. Türkiye, TR10, TR51, TR31)"
         )
 
-        # KPI Kartları (İlk seçilen seri üzerinden)
         if secilen_kfe_seriler:
             ana_seri = secilen_kfe_seriler[0]
             seri_tum = df_calc.dropna(subset=[ana_seri]).copy()
@@ -920,7 +955,6 @@ with tab_kfe:
 
             st.markdown("---")
 
-            # Çizgi Grafiği (connectgaps=False: Eksik verilerde grafik 0'a düşmez, kesilir)
             kfe_x = "Dönem" if "Dönem" in df_calc.columns else df_calc.columns[0]
             fig_kfe_all = px.line(
                 df_calc,
@@ -934,7 +968,6 @@ with tab_kfe:
             fig_kfe_all.update_layout(template="plotly_white", height=420, margin=dict(l=20, r=20, t=40, b=20))
             st.plotly_chart(fig_kfe_all, use_container_width=True)
 
-            # Yıllık (%) Değişim Çubuk Grafiği (Seçili Ana Seri İçin)
             df_yoy = df_calc[[kfe_x, ana_seri]].copy()
             df_yoy["Yıllık Değişim (%)"] = df_yoy[ana_seri].pct_change(periods=12) * 100
             df_yoy = df_yoy.dropna(subset=["Yıllık Değişim (%)"])
@@ -951,28 +984,34 @@ with tab_kfe:
                 fig_kfe_yoy.update_layout(template="plotly_white", height=350, margin=dict(l=20, r=20, t=40, b=20))
                 st.plotly_chart(fig_kfe_yoy, use_container_width=True)
 
-        # --- Harita ile Yıllık Nominal ve Reel Değişimler ---
+        # --- Bölge Kodu (81 İl) Haritası: Yıllık Nominal / Reel / USD Değişim (%) ---
         st.markdown("---")
-        st.markdown("#### 🗺️ Yıllık Değişim Haritası (Nominal / Reel / USD)")
-        # Sütun isimleri arasında il adı eşleşenler varsa doğrudan haritala
+        st.markdown("#### 🗺️ Bölge / İl Bazlı Yıllık Değişim Haritası (81 İl)")
         try:
             tr_geo = load_turkey_geojson()
-            geo_norm_set = {f["properties"]["norm_name"] for f in tr_geo.get("features", [])}
-            il_eslesen_seriler = []
-            for s_col in kfe_seri_adaylari:
-                nc = norm_il(s_col)
-                if nc in geo_norm_set:
-                    s_valid = df_calc[s_col].dropna()
+            bolge_yoy_map = {}
+            for b_kodu in set(IL_TO_BOLGE.values()):
+                col_match = match_col_for_bolge(b_kodu, kfe_seri_adaylari)
+                if col_match is not None:
+                    s_valid = df_calc[col_match].dropna()
                     if len(s_valid) >= 13 and s_valid.iloc[-13] > 0:
-                        yoy_val = (s_valid.iloc[-1] - s_valid.iloc[-13]) / s_valid.iloc[-13] * 100
-                        il_eslesen_seriler.append({
-                            "İl": s_col,
-                            "norm_name": nc,
-                            "Yıllık Değişim (%)": round(float(yoy_val), 1)
-                        })
+                        bolge_yoy_map[b_kodu] = round(
+                            float((s_valid.iloc[-1] - s_valid.iloc[-13]) / s_valid.iloc[-13] * 100), 1
+                        )
 
-            if il_eslesen_seriler:
-                df_kfe_map = pd.DataFrame(il_eslesen_seriler)
+            rows_map = []
+            for il_ad, b_kodu in IL_TO_BOLGE.items():
+                val = bolge_yoy_map.get(b_kodu, np.nan)
+                if pd.notna(val):
+                    rows_map.append({
+                        "İl": il_ad,
+                        "Bölge Kodu": b_kodu,
+                        "norm_name": norm_il(il_ad),
+                        "Yıllık Değişim (%)": val
+                    })
+
+            if rows_map:
+                df_kfe_map = pd.DataFrame(rows_map)
                 fig_kfe_map = px.choropleth(
                     df_kfe_map,
                     geojson=tr_geo,
@@ -980,17 +1019,17 @@ with tab_kfe:
                     featureidkey="properties.norm_name",
                     color="Yıllık Değişim (%)",
                     hover_name="İl",
-                    hover_data={"norm_name": False, "Yıllık Değişim (%)": ":.1f"},
+                    hover_data={"norm_name": False, "Bölge Kodu": True, "Yıllık Değişim (%)": ":.1f"},
                     color_continuous_scale="RdYlGn",
-                    title=f"İl Bazlı Yıllık % Değişim — {mod_aciklama}"
+                    title=f"81 İl (Bölge Kodu Bazlı) Yıllık % Değişim — {mod_aciklama}"
                 )
                 fig_kfe_map.update_geos(fitbounds="locations", visible=False)
-                fig_kfe_map.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=440, coloraxis_colorbar_title="%")
+                fig_kfe_map.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=460, coloraxis_colorbar_title="%")
                 st.plotly_chart(fig_kfe_map, use_container_width=True)
             else:
-                st.info("KFE tablonuzda doğrudan il adıyla eşleşen sütunlar (ör. İstanbul, Ankara, İzmir...) yer aldığında burada otomatik olarak yıllık değişim haritası çizilir.")
+                st.info("KFE tablonuzdaki bölge kodu sütunları (TR10, TR21, TR31, TR51, TR62, TR7 vb.) eşleştiğinde 81 ilin yıllık değişim haritası burada otomatik çizilir.")
         except Exception as e:
-            st.warning(f"KFE haritası yüklenemedi: {e}")
+            st.warning(f"KFE bölge haritası yüklenemedi: {e}")
 
         with st.expander("📋 Hesaplanmış KFE Veri Tablosunu Görüntüle", expanded=False):
             st.dataframe(df_calc, use_container_width=True)
