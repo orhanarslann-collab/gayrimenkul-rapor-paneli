@@ -23,6 +23,7 @@ st.markdown("""
 SHEET_ID = "1zSFy8DKqsk8o8xJAr4UQ-2n-WQ1JQdOZQxabhjcf3Bc"
 GID_TR_KONUT = "0"
 GID_IL_SATIS = "1021709210"
+GID_KFE = "2046180002"
 
 NUMERIC_COLS_TR = [
     "GM Satışları", "Tapu Harcı", "Konut Dışı GM Satışları",
@@ -69,7 +70,6 @@ def norm_il(name):
     return s
 
 def normalize_ay_column(df):
-    """Ay sütunu sayı (1, 10, 11) veya metin ('Ocak') olsa da 1..12 numaraya ve Türkçe ada çevirir."""
     if "Ay" not in df.columns:
         return df
 
@@ -79,14 +79,12 @@ def normalize_ay_column(df):
         s = str(val).strip()
         if s == "" or s.lower() == "nan":
             return 99
-        # Sayısal ay (1, 01, 1.0, 10, 11, 12)
         try:
             n = int(float(s.replace(",", ".")))
             if 1 <= n <= 12:
                 return n
         except ValueError:
             pass
-        # Metin ay ('Ocak', 'oca', 'Şubat' vb.)
         sl = s.lower()
         if sl in AY_SIRA_MAP:
             return AY_SIRA_MAP[sl]
@@ -103,7 +101,7 @@ def clean_number(series):
     def convert(val):
         if pd.isna(val):
             return 0.0
-        s = str(val).strip().replace(" ", "").replace("\xa0", "")
+        s = str(val).strip().replace(" ", "").replace("\xa0", "").replace("%", "")
         if s == "" or s.lower() == "nan" or s == "-":
             return 0.0
         if "." in s and "," in s:
@@ -144,11 +142,49 @@ def load_sheet_data(gid, numeric_cols, is_il=False):
     for col in numeric_cols:
         if col in df.columns:
             df[col] = clean_number(df[col])
-    # Kronolojik sıralama
     sort_cols = [c for c in ["Yıl", "AyNo"] if c in df.columns]
     if sort_cols:
         df = df.sort_values(sort_cols).reset_index(drop=True)
     return df
+
+@st.cache_data(ttl=3600)
+def load_kfe_data():
+    url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid={GID_KFE}"
+    df = pd.read_csv(url, dtype=str)
+    df.columns = [str(c).strip() for c in df.columns]
+
+    # Tarih sütunu varsa Yıl / Ay çıkar
+    if "Tarih" in df.columns and "Yıl" not in df.columns:
+        dt = pd.to_datetime(df["Tarih"], errors="coerce", dayfirst=True)
+        df["Yıl"] = dt.dt.year
+        df["AyNo"] = dt.dt.month
+        df["Ay"] = df["AyNo"].map(AY_NO_TO_AD)
+
+    if "Yıl" in df.columns:
+        df["Yıl"] = pd.to_numeric(df["Yıl"], errors="coerce")
+        df = df.dropna(subset=["Yıl"])
+        df["Yıl"] = df["Yıl"].astype(int)
+    if "Ay" in df.columns:
+        df = normalize_ay_column(df)
+
+    # Dönem sütunu yoksa oluştur
+    if "Dönem" not in df.columns and "Yıl" in df.columns and "Ay" in df.columns:
+        df["Dönem"] = df["Ay"].astype(str).str[:3] + "-" + df["Yıl"].astype(str).str[-2:]
+
+    # Sayısal olabilecek tüm metrik sütunlarını dönüştür
+    meta_cols = {"Dönem", "Tarih", "Yıl", "Ay", "AyNo", "Q", "Çeyrek", "İl", "Bölge"}
+    kfe_num_cols = []
+    for col in df.columns:
+        if col not in meta_cols and not col.startswith("Unnamed"):
+            converted = clean_number(df[col])
+            if converted.abs().sum() > 0:
+                df[col] = converted
+                kfe_num_cols.append(col)
+
+    sort_cols = [c for c in ["Yıl", "AyNo"] if c in df.columns]
+    if sort_cols:
+        df = df.sort_values(sort_cols).reset_index(drop=True)
+    return df, kfe_num_cols
 
 @st.cache_data(ttl=86400)
 def load_turkey_geojson():
@@ -236,7 +272,6 @@ def get_filtered_series_il(df, ipotek_secim, el_secim):
     return df[valid_cols].sum(axis=1)
 
 def plot_time_chart(df_full, df_curr, df_prev, value_col, gorunum_modu, secilen_yil, prev_yil, aktif_aylar, baslik, y_label, color_main="#0284c7", height=380):
-    """Aylık / Yıllık / Dönemsel grafik görünümünü tek yerden yönetir."""
     if gorunum_modu == "Yıllık":
         y_df = df_full.groupby("Yıl", as_index=False)[value_col].sum().sort_values("Yıl")
         y_df["Yıl"] = y_df["Yıl"].astype(str)
@@ -298,6 +333,7 @@ def plot_time_chart(df_full, df_curr, df_prev, value_col, gorunum_modu, secilen_
 try:
     df_tr = load_sheet_data(GID_TR_KONUT, NUMERIC_COLS_TR, is_il=False)
     df_il = load_sheet_data(GID_IL_SATIS, NUMERIC_COLS_IL, is_il=True)
+    df_kfe, kfe_num_cols = load_kfe_data()
 except Exception as e:
     st.error("Google E-Tablo okunamadı. Paylaşım ayarını ve bağlantıyı kontrol edin.")
     st.code(str(e))
@@ -306,13 +342,12 @@ except Exception as e:
 # --- Sol Menü (Sidebar) ---
 with st.sidebar:
     st.title("🏢 Piyasa Analitiği")
-    st.caption("Canlı Google E-Tablo • TR & İl Bazlı")
+    st.caption("Canlı Google E-Tablo • TR, İl & KFE")
     if st.button("🔄 Verileri Şimdi Güncelle"):
         st.cache_data.clear()
         st.rerun()
     st.markdown("---")
 
-    # Grafik Görünüm Modu
     gorunum_modu = st.radio(
         "📊 Grafik Görünüm Modu",
         ["Aylık", "Yıllık", "Dönemsel"],
@@ -320,11 +355,9 @@ with st.sidebar:
         horizontal=True
     )
 
-    # Yıl Filtresi
     yillar = sorted(df_tr["Yıl"].dropna().unique().tolist(), reverse=True)
     secilen_yil = st.selectbox("Yıl Seçimi", yillar + ["Tümü"], index=0)
 
-    # Ay Filtresi (Takvim sırasına göre Ocak -> Aralık)
     df_tr_yil = df_tr[df_tr["Yıl"] == secilen_yil] if secilen_yil != "Tümü" else df_tr
     df_il_yil = df_il[df_il["Yıl"] == secilen_yil] if secilen_yil != "Tümü" else df_il
 
@@ -378,11 +411,7 @@ if el_filtre != "Tümü":
     kirilim_etiketi.append(el_filtre)
 etiket_metin = " • ".join(kirilim_etiketi) if kirilim_etiketi else "Toplam (Tüm Kırılımlar)"
 
-baslik_ek = (
-    f"({secilen_yil} {donem_adi})"
-    if secilen_yil != "Tümü"
-    else "(Tüm Yıllar)"
-)
+baslik_ek = f"({secilen_yil} {donem_adi})" if secilen_yil != "Tümü" else "(Tüm Yıllar)"
 
 # --- Ana Başlık & Sekmeler ---
 st.subheader(f"📊 Gayrimenkul & Tapu İstatistikleri {baslik_ek}")
@@ -391,11 +420,12 @@ if prev_yil:
 else:
     st.caption(f"📈 Grafik Görünüm Modu: **{gorunum_modu}**")
 
-tab_genel, tab_konut, tab_isyeri, tab_il = st.tabs([
+tab_genel, tab_konut, tab_isyeri, tab_il, tab_kfe = st.tabs([
     "📑 Genel Tapu & GM",
     "🏠 Konut Satışları",
     "🏪 İşyeri Satışları",
-    "🗺️ İl Bazlı Satışlar & Haritalar"
+    "🗺️ İl Bazlı Satışlar & Haritalar",
+    "📈 Konut Fiyat Endeksi (KFE)"
 ])
 
 # ==========================================================
@@ -627,7 +657,6 @@ with tab_il:
     ).where(il_map_df["Konut Satışı"] > 0, 0).round(1)
     il_map_df["norm_name"] = il_map_df["İl"].apply(norm_il)
 
-    # --- Türkiye Haritaları ---
     st.markdown("#### 🗺️ İller Bazında Pay Haritaları")
     harita_secenekleri = {
         "Konut Satışının Payı (%)": ("Konut Payı (%)", "Blues"),
@@ -667,7 +696,6 @@ with tab_il:
 
     st.markdown("---")
 
-    # --- İl Bazlı Filtreleme & Detay Grafikler ---
     tum_iller = sorted(df_il_view["İl"].dropna().unique().tolist()) if "İl" in df_il_view.columns else []
     secilen_iller = st.multiselect(
         "İl Seçimi (Boş = Tüm İller)",
@@ -681,7 +709,6 @@ with tab_il:
     df_il_f["Arsa-Arazi / Diğer"] = (
         df_il_f["GM Satışı"] - df_il_f["Konut Satışı"] - df_il_f["Toplam İşyeri"]
     ).clip(lower=0)
-    df_il_f["Konut Dışı GM"] = (df_il_f["GM Satışı"] - df_il_f["Konut Satışı"]).clip(lower=0)
 
     df_il_prev_f = df_prev_il.copy() if not df_prev_il.empty else pd.DataFrame()
     if not df_il_prev_f.empty:
@@ -721,7 +748,6 @@ with tab_il:
 
     st.markdown("---")
 
-    # En Çok Satış Yapılan İlk 15 İl
     il_ozet = (
         df_il_f.groupby("İl", as_index=False)["Seçili Satış"]
         .sum()
@@ -741,7 +767,6 @@ with tab_il:
         fig_top_il.update_layout(template="plotly_white", height=420, margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_top_il, use_container_width=True)
 
-    # İşyeri / Arsa-Arazi / Konut Dışı Grafikleri
     st.markdown("#### 🏭 İşyeri, Arsa-Arazi ve Konut Dışı GM Analizi")
     gm1, gm2 = st.columns([1, 2])
     with gm1:
@@ -772,7 +797,6 @@ with tab_il:
             fig_gm_trend.update_layout(template="plotly_white", height=350, margin=dict(l=20, r=20, t=40, b=20))
             st.plotly_chart(fig_gm_trend, use_container_width=True)
 
-    # Konut Kırılım Dağılım Grafikleri
     il_ipo = safe_sum(df_il_f, "İpotekli")
     il_ips = safe_sum(df_il_f, "İpoteksiz")
     il_1el = safe_sum(df_il_f, "1.El")
@@ -802,6 +826,89 @@ with tab_il:
 
     with st.expander("📋 Filtrelenmiş İl Bazlı Veri Tablosunu Görüntüle", expanded=False):
         st.dataframe(il_map_df.drop(columns=["norm_name"]), use_container_width=True)
+
+# ==========================================================
+# SEKME 5: KONUT FİYAT ENDEKSİ (KFE)
+# ==========================================================
+with tab_kfe:
+    st.markdown("#### 📈 Konut Fiyat Endeksi (KFE) Analizi")
+    if df_kfe.empty or not kfe_num_cols:
+        st.info("Konut Fiyat Endeksi sekmesinde gösterilecek sayısal veri bulunamadı.")
+    else:
+        # Karşılaştırılacak endeks / seri seçimi
+        varsayilan_seriler = kfe_num_cols[:4]
+        secilen_kfe_seriler = st.multiselect(
+            "Karşılaştırılacak Endeks / Bölge Serileri",
+            options=kfe_num_cols,
+            default=varsayilan_seriler,
+            placeholder="Seri seçin (ör. Türkiye, İstanbul, Ankara, İzmir)"
+        )
+
+        # Yıl / Ay filtresini KFE'ye de uygula
+        df_kfe_view = df_kfe.copy()
+        if secilen_yil != "Tümü" and "Yıl" in df_kfe_view.columns:
+            df_kfe_view = df_kfe_view[df_kfe_view["Yıl"] == secilen_yil]
+        if secilen_aylar and "Ay" in df_kfe_view.columns:
+            df_kfe_view = df_kfe_view[df_kfe_view["Ay"].isin(secilen_aylar)]
+
+        # KPI Kartları (İlk seçilen seri üzerinden)
+        if secilen_kfe_seriler:
+            ana_seri = secilen_kfe_seriler[0]
+            seri_tum = df_kfe[df_kfe[ana_seri] > 0].copy()
+
+            if not seri_tum.empty:
+                son_deger = float(seri_tum[ana_seri].iloc[-1])
+                son_donem = seri_tum["Dönem"].iloc[-1] if "Dönem" in seri_tum.columns else ""
+                onceki_ay_deger = float(seri_tum[ana_seri].iloc[-2]) if len(seri_tum) >= 2 else None
+                onceki_yil_deger = float(seri_tum[ana_seri].iloc[-13]) if len(seri_tum) >= 13 else None
+
+                aylik_deg = ((son_deger - onceki_ay_deger) / onceki_ay_deger * 100) if onceki_ay_deger else None
+                yillik_deg = ((son_deger - onceki_yil_deger) / onceki_yil_deger * 100) if onceki_yil_deger else None
+
+                kc1, kc2, kc3 = st.columns(3)
+                kc1.metric(
+                    f"Güncel {ana_seri} ({son_donem})",
+                    f"{son_deger:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                )
+                kc2.metric(
+                    "Aylık Değişim (Son Ay)",
+                    f"%{(aylik_deg or 0):.2f}" if aylik_deg is not None else "—",
+                    f"{'+' if (aylik_deg or 0) >= 0 else ''}%{(aylik_deg or 0):.2f}" if aylik_deg is not None else None
+                )
+                kc3.metric(
+                    "Yıllık Değişim (Son 12 Ay)",
+                    f"%{(yillik_deg or 0):.2f}" if yillik_deg is not None else "—",
+                    f"{'+' if (yillik_deg or 0) >= 0 else ''}%{(yillik_deg or 0):.2f}" if yillik_deg is not None else None
+                )
+
+            st.markdown("---")
+
+            # Çizgi Grafiği (Tüm zamanlar veya seçili dönem)
+            kfe_x = "Dönem" if "Dönem" in df_kfe.columns else (df_kfe.columns[0])
+            fig_kfe = px.line(
+                df_kfe_view if not df_kfe_view.empty else df_kfe,
+                x=kfe_x,
+                y=secilen_kfe_seriler,
+                title=f"Konut Fiyat Endeksi Trendi {baslik_ek}",
+                labels={"value": "Endeks / Değer", kfe_x: "Dönem", "variable": "Seri"},
+                markers=True
+            )
+            fig_kfe.update_layout(template="plotly_white", height=420, margin=dict(l=20, r=20, t=40, b=20))
+            st.plotly_chart(fig_kfe, use_container_width=True)
+
+            # Tüm Yıllar Karşılaştırma Grafiği
+            fig_kfe_all = px.line(
+                df_kfe,
+                x=kfe_x,
+                y=secilen_kfe_seriler,
+                title="Uzun Vadeli Konut Fiyat Endeksi Seyri (Tüm Yıllar)",
+                labels={"value": "Endeks / Değer", kfe_x: "Dönem", "variable": "Seri"}
+            )
+            fig_kfe_all.update_layout(template="plotly_white", height=360, margin=dict(l=20, r=20, t=40, b=20))
+            st.plotly_chart(fig_kfe_all, use_container_width=True)
+
+        with st.expander("📋 Konut Fiyat Endeksi Ham Veri Tablosunu Görüntüle", expanded=False):
+            st.dataframe(df_kfe_view if not df_kfe_view.empty else df_kfe, use_container_width=True)
 
 # --- TR Ham Veri Önizleme Tablosu ---
 with st.expander("📋 Filtrelenmiş Türkiye Geneli (TR_Konut) Tablosunu Görüntüle", expanded=False):
