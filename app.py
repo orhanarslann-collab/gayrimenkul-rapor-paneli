@@ -164,13 +164,10 @@ def find_col_by_keywords(columns, include_keywords, exclude_keywords=None):
     return None
 
 def match_col_for_bolge(bolge_kodu, available_cols):
-    """Bölge koduna (ör. TR10, TR7, TRA) karşılık gelen KFE sütununu bulur."""
     b_low = bolge_kodu.lower()
-    # 1. Tam eşleşme
     for col in available_cols:
         if col.strip().lower() == b_low:
             return col
-    # 2. Başlangıç / içerme eşleşmesi (ör. 'TR10 - İstanbul' veya 'TR7 (Kayseri...)')
     for col in available_cols:
         cl = col.strip().lower()
         if cl.startswith(b_low + " ") or cl.startswith(b_low + "-") or cl.startswith(b_low + "_") or f"({b_low})" in cl:
@@ -854,7 +851,6 @@ with tab_kfe:
     if df_kfe.empty or not kfe_num_cols:
         st.info("Konut Fiyat Endeksi sekmesinde gösterilecek sayısal veri bulunamadı.")
     else:
-        # Otomatik makro sütun algılama (KKTC için öncelikli olarak 'KKTC Tüfe 2010')
         def_tufe = find_col_by_keywords(kfe_num_cols, ["tufe"], ["ito", "kktc", "us", "abd"])
         def_ito = find_col_by_keywords(kfe_num_cols, ["ito"])
         def_kktc = (
@@ -894,28 +890,47 @@ with tab_kfe:
             horizontal=True
         )
 
-        df_calc = df_kfe.copy()
+        df_calc_full = df_kfe.copy()
         mod_aciklama = kfe_mod
         for s_col in kfe_seri_adaylari:
             raw_s = df_kfe[s_col].replace(0, np.nan)
             if kfe_mod == "Nominal (TL)":
-                df_calc[s_col] = raw_s
+                df_calc_full[s_col] = raw_s
             elif kfe_mod == "Reel (TÜFE)" and col_tufe != "Yok":
-                df_calc[s_col] = rebase_100(raw_s / df_kfe[col_tufe].replace(0, np.nan))
+                df_calc_full[s_col] = rebase_100(raw_s / df_kfe[col_tufe].replace(0, np.nan))
             elif kfe_mod == "Reel (İTO TÜFE)" and col_ito != "Yok":
-                df_calc[s_col] = rebase_100(raw_s / df_kfe[col_ito].replace(0, np.nan))
+                df_calc_full[s_col] = rebase_100(raw_s / df_kfe[col_ito].replace(0, np.nan))
             elif kfe_mod == "Reel (KKTC TÜFE 2010)" and col_kktc != "Yok":
-                df_calc[s_col] = rebase_100(raw_s / df_kfe[col_kktc].replace(0, np.nan))
+                df_calc_full[s_col] = rebase_100(raw_s / df_kfe[col_kktc].replace(0, np.nan))
             elif kfe_mod == "Nominal (USD Bazlı)" and col_usd != "Yok":
-                df_calc[s_col] = rebase_100(raw_s / df_kfe[col_usd].replace(0, np.nan))
+                df_calc_full[s_col] = rebase_100(raw_s / df_kfe[col_usd].replace(0, np.nan))
             elif kfe_mod == "Reel (USD Bazlı • US CPI)" and col_usd != "Yok" and col_us_cpi != "Yok":
                 usd_s = raw_s / df_kfe[col_usd].replace(0, np.nan)
-                df_calc[s_col] = rebase_100(usd_s / df_kfe[col_us_cpi].replace(0, np.nan))
+                df_calc_full[s_col] = rebase_100(usd_s / df_kfe[col_us_cpi].replace(0, np.nan))
             else:
-                df_calc[s_col] = np.nan
+                df_calc_full[s_col] = np.nan
 
-        if df_calc[kfe_seri_adaylari].isna().all().all():
+        if df_calc_full[kfe_seri_adaylari].isna().all().all():
             st.warning(f"**{kfe_mod}** hesabı için gerekli enflasyon/kur sütunu eşleşmedi. Yukarıdaki **⚙️ Enflasyon & Kur Sütun Ayarları** bölümünden ilgili sütunu seçebilirsiniz.")
+
+        # --- Zaman Aralığı Seçici ---
+        kfe_x = "Dönem" if "Dönem" in df_calc_full.columns else df_calc_full.columns[0]
+        donem_listesi = df_calc_full[kfe_x].dropna().astype(str).tolist()
+        # Benzersiz sıralı dönem listesi
+        donem_listesi = list(dict.fromkeys(donem_listesi))
+
+        if len(donem_listesi) >= 2:
+            secilen_aralik = st.select_slider(
+                "⏱️ Zaman Aralığı Seçimi (Başlangıç – Bitiş)",
+                options=donem_listesi,
+                value=(donem_listesi[0], donem_listesi[-1])
+            )
+            bas_idx = donem_listesi.index(secilen_aralik[0])
+            bit_idx = donem_listesi.index(secilen_aralik[1])
+            secili_donemler = donem_listesi[bas_idx:bit_idx + 1]
+            df_calc = df_calc_full[df_calc_full[kfe_x].astype(str).isin(secili_donemler)].copy()
+        else:
+            df_calc = df_calc_full.copy()
 
         secilen_kfe_seriler = st.multiselect(
             "Karşılaştırılacak Endeks / Bölge / İl Serileri",
@@ -930,7 +945,7 @@ with tab_kfe:
 
             if not seri_tum.empty:
                 son_deger = float(seri_tum[ana_seri].iloc[-1])
-                son_donem = seri_tum["Dönem"].iloc[-1] if "Dönem" in seri_tum.columns else ""
+                son_donem = seri_tum[kfe_x].iloc[-1]
                 onceki_ay_deger = float(seri_tum[ana_seri].iloc[-2]) if len(seri_tum) >= 2 else None
                 onceki_yil_deger = float(seri_tum[ana_seri].iloc[-13]) if len(seri_tum) >= 13 else None
 
@@ -955,12 +970,11 @@ with tab_kfe:
 
             st.markdown("---")
 
-            kfe_x = "Dönem" if "Dönem" in df_calc.columns else df_calc.columns[0]
             fig_kfe_all = px.line(
                 df_calc,
                 x=kfe_x,
                 y=secilen_kfe_seriler,
-                title=f"Konut Fiyat Endeksi Seyri — {mod_aciklama} (Eksik Verilerde Kesilir)",
+                title=f"Konut Fiyat Endeksi Seyri — {mod_aciklama} ({df_calc[kfe_x].iloc[0]} – {df_calc[kfe_x].iloc[-1]})",
                 labels={"value": "Endeks (Baz = 100)" if kfe_mod != "Nominal (TL)" else "Nominal Endeks", kfe_x: "Dönem", "variable": "Seri"},
                 markers=True
             )
@@ -968,8 +982,10 @@ with tab_kfe:
             fig_kfe_all.update_layout(template="plotly_white", height=420, margin=dict(l=20, r=20, t=40, b=20))
             st.plotly_chart(fig_kfe_all, use_container_width=True)
 
-            df_yoy = df_calc[[kfe_x, ana_seri]].copy()
+            # Yıllık % Değişim Çubuk Grafiği (Tek Renk: Açıktan Koyuya Blues)
+            df_yoy = df_calc_full[[kfe_x, ana_seri]].copy()
             df_yoy["Yıllık Değişim (%)"] = df_yoy[ana_seri].pct_change(periods=12) * 100
+            df_yoy = df_yoy[df_yoy[kfe_x].astype(str).isin(df_calc[kfe_x].astype(str).tolist())]
             df_yoy = df_yoy.dropna(subset=["Yıllık Değişim (%)"])
             if not df_yoy.empty:
                 fig_kfe_yoy = px.bar(
@@ -979,12 +995,12 @@ with tab_kfe:
                     title=f"{ana_seri} Yıllık % Değişim — {mod_aciklama}",
                     labels={"Yıllık Değişim (%)": "Yıllık Değişim (%)", kfe_x: "Dönem"},
                     color="Yıllık Değişim (%)",
-                    color_continuous_scale="RdYlGn"
+                    color_continuous_scale="Blues"
                 )
                 fig_kfe_yoy.update_layout(template="plotly_white", height=350, margin=dict(l=20, r=20, t=40, b=20))
                 st.plotly_chart(fig_kfe_yoy, use_container_width=True)
 
-        # --- Bölge Kodu (81 İl) Haritası: Yıllık Nominal / Reel / USD Değişim (%) ---
+        # --- Bölge Kodu (81 İl) Haritası: Tek Renk Açıktan Koyuya (Blues) ---
         st.markdown("---")
         st.markdown("#### 🗺️ Bölge / İl Bazlı Yıllık Değişim Haritası (81 İl)")
         try:
@@ -993,7 +1009,17 @@ with tab_kfe:
             for b_kodu in set(IL_TO_BOLGE.values()):
                 col_match = match_col_for_bolge(b_kodu, kfe_seri_adaylari)
                 if col_match is not None:
-                    s_valid = df_calc[col_match].dropna()
+                    # Seçili bitiş dönemine kadar olan seriden yıllık değişimi hesapla
+                    bitis_donem = df_calc[kfe_x].iloc[-1] if not df_calc.empty else None
+                    if bitis_donem is not None:
+                        bitis_pos = df_calc_full.index[df_calc_full[kfe_x].astype(str) == str(bitis_donem)]
+                        if len(bitis_pos) > 0:
+                            s_valid = df_calc_full.loc[:bitis_pos[-1], col_match].dropna()
+                        else:
+                            s_valid = df_calc[col_match].dropna()
+                    else:
+                        s_valid = df_calc[col_match].dropna()
+
                     if len(s_valid) >= 13 and s_valid.iloc[-13] > 0:
                         bolge_yoy_map[b_kodu] = round(
                             float((s_valid.iloc[-1] - s_valid.iloc[-13]) / s_valid.iloc[-13] * 100), 1
@@ -1012,6 +1038,7 @@ with tab_kfe:
 
             if rows_map:
                 df_kfe_map = pd.DataFrame(rows_map)
+                harita_donem = df_calc[kfe_x].iloc[-1] if not df_calc.empty else ""
                 fig_kfe_map = px.choropleth(
                     df_kfe_map,
                     geojson=tr_geo,
@@ -1020,8 +1047,8 @@ with tab_kfe:
                     color="Yıllık Değişim (%)",
                     hover_name="İl",
                     hover_data={"norm_name": False, "Bölge Kodu": True, "Yıllık Değişim (%)": ":.1f"},
-                    color_continuous_scale="RdYlGn",
-                    title=f"81 İl (Bölge Kodu Bazlı) Yıllık % Değişim — {mod_aciklama}"
+                    color_continuous_scale="Blues",
+                    title=f"81 İl (Bölge Kodu Bazlı) Yıllık % Değişim — {mod_aciklama} ({harita_donem})"
                 )
                 fig_kfe_map.update_geos(fitbounds="locations", visible=False)
                 fig_kfe_map.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=460, coloraxis_colorbar_title="%")
