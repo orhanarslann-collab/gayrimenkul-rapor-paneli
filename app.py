@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import json
+from urllib.request import urlopen
 
 # --- Sayfa Yapılandırması ---
 st.set_page_config(
@@ -40,6 +42,31 @@ NUMERIC_COLS_IL = [
     "Toplam İşyeri", "Ruhsat", "İskân"
 ]
 
+AY_SIRASI = [
+    "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+    "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"
+]
+AY_SIRA_MAP = {ay.lower(): i for i, ay in enumerate(AY_SIRASI)}
+
+TR_MAP_REPLACE = str.maketrans({
+    "İ": "i", "I": "i", "ı": "i",
+    "Ş": "s", "ş": "s",
+    "Ğ": "g", "ğ": "g",
+    "Ü": "u", "ü": "u",
+    "Ö": "o", "ö": "o",
+    "Ç": "c", "ç": "c",
+})
+
+def norm_il(name):
+    if pd.isna(name):
+        return ""
+    s = str(name).strip().translate(TR_MAP_REPLACE).lower()
+    if s in ("afyonkarahisar", "afyon"):
+        return "afyon"
+    if s in ("icel", "mersin"):
+        return "mersin"
+    return s
+
 def clean_number(series):
     def convert(val):
         if pd.isna(val):
@@ -70,7 +97,7 @@ def clean_number(series):
     return series.apply(convert)
 
 @st.cache_data(ttl=3600)
-def load_sheet_data(gid, numeric_cols):
+def load_sheet_data(gid, numeric_cols, is_il=False):
     url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid={gid}"
     df = pd.read_csv(url, dtype=str)
     if "Yıl" in df.columns:
@@ -79,16 +106,60 @@ def load_sheet_data(gid, numeric_cols):
         df["Yıl"] = df["Yıl"].astype(int)
     if "Ay" in df.columns:
         df["Ay"] = df["Ay"].astype(str).str.strip()
+    if is_il and "İl" in df.columns:
+        df["İl"] = df["İl"].astype(str).str.strip()
+        haric = {"türkiye", "turkiye", "toplam", "genel toplam", "nan", ""}
+        df = df[~df["İl"].str.lower().isin(haric)]
     for col in numeric_cols:
         if col in df.columns:
             df[col] = clean_number(df[col])
     return df
 
+@st.cache_data(ttl=86400)
+def load_turkey_geojson():
+    url = "https://raw.githubusercontent.com/cihadturhan/tr-geojson/master/geo/tr-cities-utf8.json"
+    with urlopen(url, timeout=15) as resp:
+        geo = json.loads(resp.read().decode("utf-8"))
+    for feat in geo.get("features", []):
+        ad = feat.get("properties", {}).get("name", "")
+        feat["properties"]["norm_name"] = norm_il(ad)
+    return geo
+
 def fmt(val):
     return f"{val:,.0f}".replace(",", ".")
 
 def safe_sum(df, col):
-    return float(df[col].sum()) if col in df.columns else 0.0
+    return float(df[col].sum()) if (df is not None and not df.empty and col in df.columns) else 0.0
+
+def yoy_delta(curr, prev, label="Geçen Yıla Göre"):
+    """st.metric için yıllık % değişim metni üretir."""
+    if prev is None or prev <= 0:
+        return None
+    pct = (curr - prev) / prev * 100
+    isaret = "+" if pct >= 0 else ""
+    return f"{isaret}%{pct:.1f} ({label})"
+
+def get_prev_period_df(df_full, secilen_yil, aktif_aylar):
+    """Seçili yıl ve aylara karşılık gelen bir önceki yılın aynı aylarını döndürür."""
+    if secilen_yil == "Tümü" or "Yıl" not in df_full.columns:
+        return pd.DataFrame(), None
+    prev_yil = int(secilen_yil) - 1
+    df_prev = df_full[df_full["Yıl"] == prev_yil]
+    if df_prev.empty:
+        return pd.DataFrame(), None
+    if aktif_aylar and "Ay" in df_prev.columns:
+        df_prev = df_prev[df_prev["Ay"].isin(aktif_aylar)]
+    return df_prev, prev_yil
+
+def ay_etiket_olustur(aylar):
+    if not aylar:
+        return ""
+    sirali = sorted(aylar, key=lambda a: AY_SIRA_MAP.get(a.lower(), 99))
+    if len(sirali) == 1:
+        return sirali[0]
+    if len(sirali) == 12:
+        return "Tüm Yıl"
+    return f"{sirali[0]}–{sirali[-1]}"
 
 def get_filtered_series_tr(df, ipotek_secim, el_secim, prefix=""):
     c_ipo_1 = f"{prefix}İpotekli İlk Satış"
@@ -133,8 +204,8 @@ def get_filtered_series_il(df, ipotek_secim, el_secim):
 
 # --- Verileri Çek ---
 try:
-    df_tr = load_sheet_data(GID_TR_KONUT, NUMERIC_COLS_TR)
-    df_il = load_sheet_data(GID_IL_SATIS, NUMERIC_COLS_IL)
+    df_tr = load_sheet_data(GID_TR_KONUT, NUMERIC_COLS_TR, is_il=False)
+    df_il = load_sheet_data(GID_IL_SATIS, NUMERIC_COLS_IL, is_il=True)
 except Exception as e:
     st.error("Google E-Tablo okunamadı. Paylaşım ayarını ve bağlantıyı kontrol edin.")
     st.code(str(e))
@@ -149,20 +220,23 @@ with st.sidebar:
         st.rerun()
     st.markdown("---")
 
-    # Yıl Filtresi
+    # Yıl Filtresi (Varsayılan en güncel yıl, YoY kıyas hemen görünsün diye)
     yillar = sorted(df_tr["Yıl"].dropna().unique().tolist(), reverse=True)
-    secilen_yil = st.selectbox("Yıl Seçimi", ["Tümü"] + yillar, index=0)
+    secilen_yil = st.selectbox("Yıl Seçimi", yillar + ["Tümü"], index=0)
 
     # Ay Filtresi
     df_tr_yil = df_tr[df_tr["Yıl"] == secilen_yil] if secilen_yil != "Tümü" else df_tr
     df_il_yil = df_il[df_il["Yıl"] == secilen_yil] if secilen_yil != "Tümü" else df_il
 
-    aylar = df_tr_yil["Ay"].dropna().unique().tolist()
+    aylar_mevcut = sorted(
+        df_tr_yil["Ay"].dropna().unique().tolist(),
+        key=lambda a: AY_SIRA_MAP.get(a.lower(), 99)
+    )
     secilen_aylar = st.multiselect(
-        "Ay Filtresi (Boş = Tümü)",
-        options=aylar,
+        "Ay Filtresi (Boş = Mevcut Tüm Aylar)",
+        options=aylar_mevcut,
         default=[],
-        placeholder="Tüm aylar seçili"
+        placeholder="Tüm mevcut aylar (ör. Oca–Kas)"
     )
 
     st.markdown("---")
@@ -180,12 +254,23 @@ with st.sidebar:
         horizontal=True
     )
 
-# --- Ortak Filtreleri Uygula ---
+# --- Ortak Filtreleri ve Önceki Yıl Karşılaştırmasını Uygula ---
 df_view = df_tr_yil.copy()
 df_il_view = df_il_yil.copy()
 if secilen_aylar:
     df_view = df_view[df_view["Ay"].isin(secilen_aylar)]
     df_il_view = df_il_view[df_il_view["Ay"].isin(secilen_aylar)]
+
+# Adil YoY kıyas için seçili yıldaki gerçek aktif ayları bul (örn: 2026'da Oca–Kas)
+aktif_aylar = secilen_aylar if secilen_aylar else sorted(
+    df_view["Ay"].dropna().unique().tolist(),
+    key=lambda a: AY_SIRA_MAP.get(a.lower(), 99)
+)
+donem_adi = ay_etiket_olustur(aktif_aylar)
+
+df_prev_tr, prev_yil = get_prev_period_df(df_tr, secilen_yil, aktif_aylar)
+df_prev_il, _ = get_prev_period_df(df_il, secilen_yil, aktif_aylar)
+kiyas_etiket = f"{prev_yil} {donem_adi}" if prev_yil else ""
 
 kirilim_etiketi = []
 if ipotek_filtre != "Tümü":
@@ -195,19 +280,21 @@ if el_filtre != "Tümü":
 etiket_metin = " • ".join(kirilim_etiketi) if kirilim_etiketi else "Toplam (Tüm Kırılımlar)"
 
 baslik_ek = (
-    f"({secilen_yil}" + (f" • {len(secilen_aylar)} Ay)" if secilen_aylar else ")")
+    f"({secilen_yil} {donem_adi})"
     if secilen_yil != "Tümü"
     else "(Tüm Yıllar)"
 )
 
 # --- Ana Başlık & Sekmeler ---
 st.subheader(f"📊 Gayrimenkul & Tapu İstatistikleri {baslik_ek}")
+if prev_yil:
+    st.caption(f"📈 Değişim oranları (oklar), **{prev_yil} yılının aynı dönemi ({donem_adi})** ile karşılaştırılarak hesaplanmıştır.")
 
 tab_genel, tab_konut, tab_isyeri, tab_il = st.tabs([
     "📑 Genel Tapu & GM",
     "🏠 Konut Satışları",
     "🏪 İşyeri Satışları",
-    "🗺️ İl Bazlı Satışlar"
+    "🗺️ İl Bazlı Satışlar & Haritalar"
 ])
 
 # ==========================================================
@@ -219,32 +306,55 @@ with tab_genel:
     konut_disi = safe_sum(df_view, "Konut Dışı GM Satışları")
     isyeri_top = safe_sum(df_view, "Toplam İşyeri")
 
+    prev_gm = safe_sum(df_prev_tr, "GM Satışları")
+    prev_harc = safe_sum(df_prev_tr, "Tapu Harcı")
+    prev_konut_disi = safe_sum(df_prev_tr, "Konut Dışı GM Satışları")
+    prev_isyeri_top = safe_sum(df_prev_tr, "Toplam İşyeri")
+
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Toplam GM Satışı", fmt(toplam_gm))
-    c2.metric("Toplam Tapu Harcı", f"{fmt(toplam_harc)} ₺")
-    c3.metric(
-        "Konut Dışı GM Satışı",
-        fmt(konut_disi),
-        f"%{(konut_disi / toplam_gm * 100):.1f} Pay" if toplam_gm > 0 else None
-    )
-    c4.metric("Toplam İşyeri Satışı", fmt(isyeri_top))
+    c1.metric("Toplam GM Satışı", fmt(toplam_gm), yoy_delta(toplam_gm, prev_gm, kiyas_etiket))
+    c2.metric("Toplam Tapu Harcı", f"{fmt(toplam_harc)} ₺", yoy_delta(toplam_harc, prev_harc, kiyas_etiket))
+    c3.metric("Konut Dışı GM Satışı", fmt(konut_disi), yoy_delta(konut_disi, prev_konut_disi, kiyas_etiket))
+    c4.metric("Toplam İşyeri Satışı", fmt(isyeri_top), yoy_delta(isyeri_top, prev_isyeri_top, kiyas_etiket))
 
     st.markdown("---")
     if "Dönem" in df_view.columns and "GM Satışları" in df_view.columns:
         g1, g2 = st.columns([2, 1])
         with g1:
-            fig_line = px.line(
-                df_view[df_view["GM Satışları"] > 0],
-                x="Dönem",
-                y="GM Satışları",
-                title="Dönemsel Toplam GM Satış Trendi",
-                labels={"GM Satışları": "İşlem Adedi", "Dönem": "Dönem"},
-                line_shape="spline",
-                markers=True
-            )
-            fig_line.update_traces(line_color="#0284c7")
-            fig_line.update_layout(template="plotly_white", height=380, margin=dict(l=20, r=20, t=40, b=20))
-            st.plotly_chart(fig_line, use_container_width=True)
+            if not df_prev_tr.empty and "Ay" in df_prev_tr.columns:
+                comp_curr = df_view.groupby("Ay", as_index=False)["GM Satışları"].sum()
+                comp_curr["Yıl"] = str(secilen_yil)
+                comp_prev = df_prev_tr.groupby("Ay", as_index=False)["GM Satışları"].sum()
+                comp_prev["Yıl"] = str(prev_yil)
+                comp_df = pd.concat([comp_prev, comp_curr], ignore_index=True)
+                comp_df["ay_no"] = comp_df["Ay"].str.lower().map(AY_SIRA_MAP).fillna(99)
+                comp_df = comp_df.sort_values("ay_no")
+
+                fig_comp = px.bar(
+                    comp_df,
+                    x="Ay",
+                    y="GM Satışları",
+                    color="Yıl",
+                    barmode="group",
+                    title=f"Aylık GM Satışları Karşılaştırması: {prev_yil} vs {secilen_yil}",
+                    labels={"GM Satışları": "İşlem Adedi", "Ay": "Ay"},
+                    color_discrete_sequence=["#94a3b8", "#0284c7"]
+                )
+                fig_comp.update_layout(template="plotly_white", height=380, margin=dict(l=20, r=20, t=40, b=20))
+                st.plotly_chart(fig_comp, use_container_width=True)
+            else:
+                fig_line = px.line(
+                    df_view[df_view["GM Satışları"] > 0],
+                    x="Dönem",
+                    y="GM Satışları",
+                    title="Dönemsel Toplam GM Satış Trendi",
+                    labels={"GM Satışları": "İşlem Adedi", "Dönem": "Dönem"},
+                    line_shape="spline",
+                    markers=True
+                )
+                fig_line.update_traces(line_color="#0284c7")
+                fig_line.update_layout(template="plotly_white", height=380, margin=dict(l=20, r=20, t=40, b=20))
+                st.plotly_chart(fig_line, use_container_width=True)
         with g2:
             konut_ici = max(toplam_gm - konut_disi, 0)
             fig_pie = px.pie(
@@ -269,6 +379,10 @@ with tab_konut:
     pay_oran = (secili_toplam / genel_konut_toplam * 100) if genel_konut_toplam > 0 else 0
     yabanci = safe_sum(df_konut, "Yabancıya Satışlar")
 
+    prev_secili_toplam = get_filtered_series_tr(df_prev_tr, ipotek_filtre, el_filtre, prefix="").sum() if not df_prev_tr.empty else 0.0
+    prev_genel_konut = safe_sum(df_prev_tr, "Toplam Konut Satışı")
+    prev_yabanci = safe_sum(df_prev_tr, "Yabancıya Satışlar")
+
     ipotekli = safe_sum(df_konut, "İpotekli Konut Satışı")
     ipoteksiz = safe_sum(df_konut, "İpoteksiz Konut Satışı")
     el_1 = safe_sum(df_konut, "1.El Satışlar")
@@ -276,10 +390,10 @@ with tab_konut:
 
     st.caption(f"Aktif Filtre: **{etiket_metin}**")
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Seçili Konut Satışı", fmt(secili_toplam))
+    k1.metric("Seçili Konut Satışı", fmt(secili_toplam), yoy_delta(secili_toplam, prev_secili_toplam, kiyas_etiket))
     k2.metric("Toplam Konut İçindeki Payı", f"%{pay_oran:.1f}")
-    k3.metric("Genel Toplam Konut Satışı", fmt(genel_konut_toplam))
-    k4.metric("Yabancıya Satış (Genel)", fmt(yabanci))
+    k3.metric("Genel Toplam Konut Satışı", fmt(genel_konut_toplam), yoy_delta(genel_konut_toplam, prev_genel_konut, kiyas_etiket))
+    k4.metric("Yabancıya Satış (Genel)", fmt(yabanci), yoy_delta(yabanci, prev_yabanci, kiyas_etiket))
 
     st.markdown("---")
 
@@ -305,7 +419,30 @@ with tab_konut:
         fig_el.update_layout(height=320, margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_el, use_container_width=True)
 
-    if "Dönem" in df_konut.columns:
+    # Bu Yıl vs Geçen Yıl Aylık Konut Kıyas Grafiği
+    if not df_prev_tr.empty and "Ay" in df_prev_tr.columns:
+        df_prev_k = df_prev_tr.copy()
+        df_prev_k["Seçili Satış"] = get_filtered_series_tr(df_prev_k, ipotek_filtre, el_filtre, prefix="")
+
+        c_k = df_konut.groupby("Ay", as_index=False)["Seçili Satış"].sum()
+        c_k["Yıl"] = str(secilen_yil)
+        p_k = df_prev_k.groupby("Ay", as_index=False)["Seçili Satış"].sum()
+        p_k["Yıl"] = str(prev_yil)
+        k_comp = pd.concat([p_k, c_k], ignore_index=True)
+        k_comp["ay_no"] = k_comp["Ay"].str.lower().map(AY_SIRA_MAP).fillna(99)
+        k_comp = k_comp.sort_values("ay_no")
+
+        fig_k_bar = px.bar(
+            k_comp,
+            x="Ay",
+            y="Seçili Satış",
+            color="Yıl",
+            barmode="group",
+            title=f"Konut Satışları Karşılaştırması ({prev_yil} vs {secilen_yil}) — {etiket_metin}",
+            labels={"Seçili Satış": "Satış Adedi", "Ay": "Ay"},
+            color_discrete_sequence=["#94a3b8", "#1e3a8a"]
+        )
+    else:
         fig_k_bar = px.bar(
             df_konut[df_konut["Seçili Satış"] > 0],
             x="Dönem",
@@ -314,8 +451,8 @@ with tab_konut:
             labels={"Seçili Satış": "Satış Adedi", "Dönem": "Dönem"},
             color_discrete_sequence=["#1e3a8a"]
         )
-        fig_k_bar.update_layout(template="plotly_white", height=380, margin=dict(l=20, r=20, t=40, b=20))
-        st.plotly_chart(fig_k_bar, use_container_width=True)
+    fig_k_bar.update_layout(template="plotly_white", height=380, margin=dict(l=20, r=20, t=40, b=20))
+    st.plotly_chart(fig_k_bar, use_container_width=True)
 
 # ==========================================================
 # SEKME 3: İŞYERİ SATIŞLARI
@@ -328,6 +465,9 @@ with tab_isyeri:
     genel_isyeri_top = safe_sum(df_isyeri, "Toplam İşyeri")
     is_pay_oran = (secili_isyeri_top / genel_isyeri_top * 100) if genel_isyeri_top > 0 else 0
 
+    prev_secili_isyeri = get_filtered_series_tr(df_prev_tr, ipotek_filtre, el_filtre, prefix="İşyeri ").sum() if not df_prev_tr.empty else 0.0
+    prev_genel_isyeri = safe_sum(df_prev_tr, "Toplam İşyeri")
+
     is_ipo_1 = safe_sum(df_isyeri, "İşyeri İpotekli İlk Satış")
     is_ipo_2 = safe_sum(df_isyeri, "İşyeri İpotekli 2.El Satış")
     is_ips_1 = safe_sum(df_isyeri, "İşyeri İpoteksiz İlk Satış")
@@ -335,9 +475,9 @@ with tab_isyeri:
 
     st.caption(f"Aktif Filtre: **{etiket_metin}**")
     i1, i2, i3 = st.columns(3)
-    i1.metric("Seçili İşyeri Satışı", fmt(secili_isyeri_top))
+    i1.metric("Seçili İşyeri Satışı", fmt(secili_isyeri_top), yoy_delta(secili_isyeri_top, prev_secili_isyeri, kiyas_etiket))
     i2.metric("Toplam İşyeri İçindeki Payı", f"%{is_pay_oran:.1f}")
-    i3.metric("Genel Toplam İşyeri Satışı", fmt(genel_isyeri_top))
+    i3.metric("Genel Toplam İşyeri Satışı", fmt(genel_isyeri_top), yoy_delta(genel_isyeri_top, prev_genel_isyeri, kiyas_etiket))
 
     st.markdown("---")
 
@@ -363,7 +503,29 @@ with tab_isyeri:
         fig_is_el.update_layout(height=320, margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_is_el, use_container_width=True)
 
-    if "Dönem" in df_isyeri.columns:
+    if not df_prev_tr.empty and "Ay" in df_prev_tr.columns:
+        df_prev_is = df_prev_tr.copy()
+        df_prev_is["Seçili İşyeri"] = get_filtered_series_tr(df_prev_is, ipotek_filtre, el_filtre, prefix="İşyeri ")
+
+        c_i = df_isyeri.groupby("Ay", as_index=False)["Seçili İşyeri"].sum()
+        c_i["Yıl"] = str(secilen_yil)
+        p_i = df_prev_is.groupby("Ay", as_index=False)["Seçili İşyeri"].sum()
+        p_i["Yıl"] = str(prev_yil)
+        i_comp = pd.concat([p_i, c_i], ignore_index=True)
+        i_comp["ay_no"] = i_comp["Ay"].str.lower().map(AY_SIRA_MAP).fillna(99)
+        i_comp = i_comp.sort_values("ay_no")
+
+        fig_is_bar = px.bar(
+            i_comp,
+            x="Ay",
+            y="Seçili İşyeri",
+            color="Yıl",
+            barmode="group",
+            title=f"İşyeri Satışları Karşılaştırması ({prev_yil} vs {secilen_yil}) — {etiket_metin}",
+            labels={"Seçili İşyeri": "Satış Adedi", "Ay": "Ay"},
+            color_discrete_sequence=["#94a3b8", "#ea580c"]
+        )
+    else:
         fig_is_bar = px.bar(
             df_isyeri[df_isyeri["Seçili İşyeri"] > 0],
             x="Dönem",
@@ -372,41 +534,138 @@ with tab_isyeri:
             labels={"Seçili İşyeri": "Satış Adedi", "Dönem": "Dönem"},
             color_discrete_sequence=["#0284c7"]
         )
-        fig_is_bar.update_layout(template="plotly_white", height=380, margin=dict(l=20, r=20, t=40, b=20))
-        st.plotly_chart(fig_is_bar, use_container_width=True)
+    fig_is_bar.update_layout(template="plotly_white", height=380, margin=dict(l=20, r=20, t=40, b=20))
+    st.plotly_chart(fig_is_bar, use_container_width=True)
 
 # ==========================================================
-# SEKME 4: İL BAZLI SATIŞLAR
+# SEKME 4: İL BAZLI SATIŞLAR, HARİTALAR & ARSA-ARAZİ
 # ==========================================================
 with tab_il:
-    if "İl" in df_il_view.columns:
-        tum_iller = sorted(df_il_view["İl"].dropna().unique().tolist())
-        secilen_iller = st.multiselect(
-            "İl Seçimi (Boş = Tüm İller)",
-            options=tum_iller,
-            default=[],
-            placeholder="Karşılaştırmak istediğiniz illeri seçin (ör. İstanbul, Ankara, İzmir)"
-        )
-    else:
-        secilen_iller = []
+    df_il_all = df_il_view.copy()
+    for c in ["GM Satışı", "Konut Satışı", "Toplam İşyeri", "İpotekli", "1.El", "İpoteksiz", "2.El"]:
+        if c not in df_il_all.columns:
+            df_il_all[c] = 0.0
 
-    df_il_f = df_il_view.copy()
+    il_map_df = df_il_all.groupby("İl", as_index=False).agg({
+        "GM Satışı": "sum",
+        "Konut Satışı": "sum",
+        "Toplam İşyeri": "sum",
+        "İpotekli": "sum",
+        "1.El": "sum",
+    })
+    il_map_df["Arsa-Arazi / Konut Dışı"] = (
+        il_map_df["GM Satışı"] - il_map_df["Konut Satışı"] - il_map_df["Toplam İşyeri"]
+    ).clip(lower=0)
+    il_map_df["Konut Dışı GM"] = (il_map_df["GM Satışı"] - il_map_df["Konut Satışı"]).clip(lower=0)
+
+    il_map_df["Konut Payı (%)"] = (
+        il_map_df["Konut Satışı"] / il_map_df["GM Satışı"] * 100
+    ).where(il_map_df["GM Satışı"] > 0, 0).round(1)
+    il_map_df["İşyeri Payı (%)"] = (
+        il_map_df["Toplam İşyeri"] / il_map_df["GM Satışı"] * 100
+    ).where(il_map_df["GM Satışı"] > 0, 0).round(1)
+    il_map_df["Arsa-Arazi Payı (%)"] = (
+        il_map_df["Arsa-Arazi / Konut Dışı"] / il_map_df["GM Satışı"] * 100
+    ).where(il_map_df["GM Satışı"] > 0, 0).round(1)
+    il_map_df["İpotekli Konut Payı (%)"] = (
+        il_map_df["İpotekli"] / il_map_df["Konut Satışı"] * 100
+    ).where(il_map_df["Konut Satışı"] > 0, 0).round(1)
+    il_map_df["1. El Konut Payı (%)"] = (
+        il_map_df["1.El"] / il_map_df["Konut Satışı"] * 100
+    ).where(il_map_df["Konut Satışı"] > 0, 0).round(1)
+    il_map_df["norm_name"] = il_map_df["İl"].apply(norm_il)
+
+    # --- Türkiye Haritaları ---
+    st.markdown("#### 🗺️ İller Bazında Pay Haritaları")
+    harita_secenekleri = {
+        "Konut Satışının Payı (%)": ("Konut Payı (%)", "Blues"),
+        "İşyeri Payı (%)": ("İşyeri Payı (%)", "Oranges"),
+        "Arsa-Arazi (Konut+İşyeri Dışı) Payı (%)": ("Arsa-Arazi Payı (%)", "Greens"),
+        "İpotekli Konut Satışı Payı (%)": ("İpotekli Konut Payı (%)", "Purples"),
+        "1. El Konut Satışı Payı (%)": ("1. El Konut Payı (%)", "Teal"),
+    }
+    secilen_harita = st.selectbox("Haritada Gösterilecek Oran", list(harita_secenekleri.keys()), index=0)
+    map_col, map_color = harita_secenekleri[secilen_harita]
+
+    try:
+        tr_geo = load_turkey_geojson()
+        fig_map = px.choropleth(
+            il_map_df,
+            geojson=tr_geo,
+            locations="norm_name",
+            featureidkey="properties.norm_name",
+            color=map_col,
+            hover_name="İl",
+            hover_data={
+                "norm_name": False,
+                "GM Satışı": ":,.0f",
+                "Konut Satışı": ":,.0f",
+                "Toplam İşyeri": ":,.0f",
+                "Arsa-Arazi / Konut Dışı": ":,.0f",
+                map_col: ":.1f"
+            },
+            color_continuous_scale=map_color,
+            title=f"Türkiye İl Bazında {secilen_harita} {baslik_ek}"
+        )
+        fig_map.update_geos(fitbounds="locations", visible=False)
+        fig_map.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=480, coloraxis_colorbar_title="%")
+        st.plotly_chart(fig_map, use_container_width=True)
+    except Exception as e:
+        st.warning(f"Harita sınır dosyası yüklenemedi: {e}")
+
+    st.markdown("---")
+
+    # --- İl Bazlı Filtreleme & Detay Grafikler ---
+    tum_iller = sorted(df_il_view["İl"].dropna().unique().tolist()) if "İl" in df_il_view.columns else []
+    secilen_iller = st.multiselect(
+        "İl Seçimi (Boş = Tüm İller)",
+        options=tum_iller,
+        default=[],
+        placeholder="Karşılaştırmak istediğiniz illeri seçin (ör. İstanbul, Ankara, İzmir)"
+    )
+
+    df_il_f = df_il_all.copy()
     df_il_f["Seçili Satış"] = get_filtered_series_il(df_il_f, ipotek_filtre, el_filtre)
+    df_il_f["Arsa-Arazi / Diğer"] = (
+        df_il_f["GM Satışı"] - df_il_f["Konut Satışı"] - df_il_f["Toplam İşyeri"]
+    ).clip(lower=0)
+    df_il_f["Konut Dışı GM"] = (df_il_f["GM Satışı"] - df_il_f["Konut Satışı"]).clip(lower=0)
+
+    df_il_prev_f = df_prev_il.copy() if not df_prev_il.empty else pd.DataFrame()
+    if not df_il_prev_f.empty:
+        for c in ["GM Satışı", "Konut Satışı", "Toplam İşyeri", "Ruhsat", "İskân"]:
+            if c not in df_il_prev_f.columns:
+                df_il_prev_f[c] = 0.0
+        df_il_prev_f["Seçili Satış"] = get_filtered_series_il(df_il_prev_f, ipotek_filtre, el_filtre)
+        df_il_prev_f["Arsa-Arazi / Diğer"] = (
+            df_il_prev_f["GM Satışı"] - df_il_prev_f["Konut Satışı"] - df_il_prev_f["Toplam İşyeri"]
+        ).clip(lower=0)
+
     if secilen_iller:
         df_il_f = df_il_f[df_il_f["İl"].isin(secilen_iller)]
+        if not df_il_prev_f.empty:
+            df_il_prev_f = df_il_prev_f[df_il_prev_f["İl"].isin(secilen_iller)]
 
     il_secili_konut = df_il_f["Seçili Satış"].sum()
     il_genel_konut = safe_sum(df_il_f, "Konut Satışı")
     il_isyeri = safe_sum(df_il_f, "Toplam İşyeri")
+    il_arsa = df_il_f["Arsa-Arazi / Diğer"].sum()
     il_ruhsat = safe_sum(df_il_f, "Ruhsat")
     il_iskan = safe_sum(df_il_f, "İskân")
 
-    st.caption(f"Aktif Kırılım: **{etiket_metin}**" + (f" • Seçili İl: {', '.join(secilen_iller)}" if secilen_iller else " • Tüm Türkiye"))
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Seçili Konut Satışı", fmt(il_secili_konut), f"%{(il_secili_konut / il_genel_konut * 100):.1f} Pay" if il_genel_konut > 0 else None)
-    m2.metric("Toplam İşyeri Satışı", fmt(il_isyeri))
-    m3.metric("Yapı Ruhsatı (Daire)", fmt(il_ruhsat))
-    m4.metric("Yapı Kullanım / İskân", fmt(il_iskan))
+    prev_il_secili = safe_sum(df_il_prev_f, "Seçili Satış")
+    prev_il_isyeri = safe_sum(df_il_prev_f, "Toplam İşyeri")
+    prev_il_arsa = safe_sum(df_il_prev_f, "Arsa-Arazi / Diğer")
+    prev_il_ruhsat = safe_sum(df_il_prev_f, "Ruhsat")
+    prev_il_iskan = safe_sum(df_il_prev_f, "İskân")
+
+    st.caption(f"Aktif Kırılım: **{etiket_metin}**" + (f" • Seçili İl: {', '.join(secilen_iller)}" if secilen_iller else " • Tüm İller"))
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Seçili Konut Satışı", fmt(il_secili_konut), yoy_delta(il_secili_konut, prev_il_secili, kiyas_etiket))
+    m2.metric("Toplam İşyeri Satışı", fmt(il_isyeri), yoy_delta(il_isyeri, prev_il_isyeri, kiyas_etiket))
+    m3.metric("Arsa-Arazi / Diğer GM", fmt(il_arsa), yoy_delta(il_arsa, prev_il_arsa, kiyas_etiket))
+    m4.metric("Yapı Ruhsatı", fmt(il_ruhsat), yoy_delta(il_ruhsat, prev_il_ruhsat, kiyas_etiket))
+    m5.metric("İskân", fmt(il_iskan), yoy_delta(il_iskan, prev_il_iskan, kiyas_etiket))
 
     st.markdown("---")
 
@@ -430,7 +689,37 @@ with tab_il:
         fig_top_il.update_layout(template="plotly_white", height=420, margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_top_il, use_container_width=True)
 
-    # Dağılım Grafikleri (Seçili İl / İller)
+    # İşyeri / Arsa-Arazi / Konut Dışı Grafikleri
+    st.markdown("#### 🏭 İşyeri, Arsa-Arazi ve Konut Dışı GM Analizi")
+    gm1, gm2 = st.columns([1, 2])
+    with gm1:
+        fig_gm_pie = px.pie(
+            values=[il_genel_konut, il_isyeri, il_arsa],
+            names=["Konut", "İşyeri", "Arsa-Arazi / Diğer"],
+            hole=0.55,
+            title="GM Satış Dağılımı (Seçili İl/İller)",
+            color_discrete_sequence=["#1e3a8a", "#ea580c", "#16a34a"]
+        )
+        fig_gm_pie.update_layout(height=350, margin=dict(l=20, r=20, t=40, b=20))
+        st.plotly_chart(fig_gm_pie, use_container_width=True)
+    with gm2:
+        if "Dönem" in df_il_f.columns:
+            gm_trend = df_il_f.groupby("Dönem", as_index=False)[
+                ["Toplam İşyeri", "Arsa-Arazi / Diğer", "Konut Dışı GM"]
+            ].sum()
+            fig_gm_trend = px.bar(
+                gm_trend,
+                x="Dönem",
+                y=["Toplam İşyeri", "Arsa-Arazi / Diğer"],
+                title="Dönemsel İşyeri & Arsa-Arazi (Konut Dışı) Satışları",
+                labels={"value": "İşlem Adedi", "Dönem": "Dönem", "variable": "Kategori"},
+                barmode="group",
+                color_discrete_sequence=["#ea580c", "#16a34a"]
+            )
+            fig_gm_trend.update_layout(template="plotly_white", height=350, margin=dict(l=20, r=20, t=40, b=20))
+            st.plotly_chart(fig_gm_trend, use_container_width=True)
+
+    # Konut Kırılım Dağılım Grafikleri
     il_ipo = safe_sum(df_il_f, "İpotekli")
     il_ips = safe_sum(df_il_f, "İpoteksiz")
     il_1el = safe_sum(df_il_f, "1.El")
@@ -458,22 +747,8 @@ with tab_il:
         fig_il_el.update_layout(height=320, margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_il_el, use_container_width=True)
 
-    # Dönemsel İl Trendi
-    if "Dönem" in df_il_f.columns:
-        il_trend = df_il_f.groupby("Dönem", as_index=False)["Seçili Satış"].sum()
-        fig_il_trend = px.bar(
-            il_trend[il_trend["Seçili Satış"] > 0],
-            x="Dönem",
-            y="Seçili Satış",
-            title=f"Dönemsel Konut Satış Trendi — {etiket_metin}",
-            labels={"Seçili Satış": "Satış Adedi", "Dönem": "Dönem"},
-            color_discrete_sequence=["#0284c7"]
-        )
-        fig_il_trend.update_layout(template="plotly_white", height=360, margin=dict(l=20, r=20, t=40, b=20))
-        st.plotly_chart(fig_il_trend, use_container_width=True)
-
     with st.expander("📋 Filtrelenmiş İl Bazlı Veri Tablosunu Görüntüle", expanded=False):
-        st.dataframe(df_il_f, use_container_width=True)
+        st.dataframe(il_map_df.drop(columns=["norm_name"]), use_container_width=True)
 
 # --- TR Ham Veri Önizleme Tablosu ---
 with st.expander("📋 Filtrelenmiş Türkiye Geneli (TR_Konut) Tablosunu Görüntüle", expanded=False):
