@@ -378,16 +378,40 @@ def plot_time_chart(df_full, df_curr, df_prev, value_col, gorunum_modu, secilen_
     fig.update_layout(template="plotly_white", height=height, margin=dict(l=20, r=20, t=40, b=20))
     return fig
 
-def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_prefix, birim_etiket="Endeks"):
-    """KFE, Kira Endeksi ve Ticari Endeks için ortak analiz bileşeni."""
+def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_prefix, birim_etiket="Endeks", is_quarterly=False):
+    """KFE, Kira Endeksi, Birim Fiyat/Kira ve Ticari Endeks için ortak analiz bileşeni."""
     st.markdown(f"#### {baslik}")
     if df_idx.empty or not num_cols:
         st.info(f"{baslik} sekmesinde gösterilecek sayısal veri bulunamadı.")
         return
 
-    # Makro serileri KFE tablosundan merge et (Dönem üzerinden)
+    yoy_lag = 4 if is_quarterly else 12
+    yoy_idx = yoy_lag + 1
+    deg_etiket = "Çeyreklik Değişim" if is_quarterly else "Aylık Değişim"
+    yil_etiket = "Yıllık Değişim (4 Çeyrek)" if is_quarterly else "Yıllık Değişim (12 Ay)"
+
+    # Makro serileri KFE tablosundan merge et
     merged = df_idx.copy()
-    if "Dönem" in merged.columns and "Dönem" in makro_df.columns:
+    if is_quarterly:
+        def get_q(df_in):
+            if "Çeyrek" in df_in.columns:
+                return df_in["Çeyrek"].astype(str).str.extract(r"(\d)")[0].astype(float)
+            if "Q" in df_in.columns:
+                return df_in["Q"].astype(str).str.extract(r"(\d)")[0].astype(float)
+            if "AyNo" in df_in.columns:
+                return np.ceil(df_in["AyNo"] / 3.0)
+            if "Dönem" in df_in.columns:
+                return df_in["Dönem"].astype(str).str.extract(r"[QqÇç]\s*(\d)")[0].astype(float)
+            return pd.Series(np.nan, index=df_in.index)
+
+        merged["_Q"] = get_q(merged)
+        makro_tmp = makro_df.copy()
+        makro_tmp["_Q"] = get_q(makro_tmp)
+        ek_makro = [c for c in makro_cols if c not in merged.columns]
+        if ek_makro and "Yıl" in merged.columns and "Yıl" in makro_tmp.columns:
+            m_q = makro_tmp.groupby(["Yıl", "_Q"], as_index=False)[ek_makro].mean()
+            merged = pd.merge(merged, m_q, on=["Yıl", "_Q"], how="left")
+    elif "Dönem" in merged.columns and "Dönem" in makro_df.columns:
         ek_makro = [c for c in makro_cols if c not in merged.columns]
         if ek_makro:
             merged = pd.merge(merged, makro_df[["Dönem"] + ek_makro].drop_duplicates("Dönem"), on="Dönem", how="left")
@@ -492,10 +516,10 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
         if not seri_tum.empty:
             son_deger = float(seri_tum[ana_seri].iloc[-1])
             son_donem = seri_tum[x_col].iloc[-1]
-            prev_ay = float(seri_tum[ana_seri].iloc[-2]) if len(seri_tum) >= 2 else None
-            prev_yil = float(seri_tum[ana_seri].iloc[-13]) if len(seri_tum) >= 13 else None
+            prev_donem = float(seri_tum[ana_seri].iloc[-2]) if len(seri_tum) >= 2 else None
+            prev_yil = float(seri_tum[ana_seri].iloc[-yoy_idx]) if len(seri_tum) >= yoy_idx else None
 
-            aylik_deg = ((son_deger - prev_ay) / prev_ay * 100) if (prev_ay and prev_ay > 0) else None
+            donem_deg = ((son_deger - prev_donem) / prev_donem * 100) if (prev_donem and prev_donem > 0) else None
             yillik_deg = ((son_deger - prev_yil) / prev_yil * 100) if (prev_yil and prev_yil > 0) else None
 
             kc1, kc2, kc3 = st.columns(3)
@@ -503,8 +527,8 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
                 f"Güncel {ana_seri} — {mod} ({son_donem})",
                 f"{son_deger:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
             )
-            kc2.metric("Aylık Değişim", f"%{(aylik_deg or 0):.2f}" if aylik_deg is not None else "—", f"{'+' if (aylik_deg or 0) >= 0 else ''}%{(aylik_deg or 0):.2f}" if aylik_deg is not None else None)
-            kc3.metric("Yıllık Değişim (12 Ay)", f"%{(yillik_deg or 0):.2f}" if yillik_deg is not None else "—", f"{'+' if (yillik_deg or 0) >= 0 else ''}%{(yillik_deg or 0):.2f}" if yillik_deg is not None else None)
+            kc2.metric(deg_etiket, f"%{(donem_deg or 0):.2f}" if donem_deg is not None else "—", f"{'+' if (donem_deg or 0) >= 0 else ''}%{(donem_deg or 0):.2f}" if donem_deg is not None else None)
+            kc3.metric(yil_etiket, f"%{(yillik_deg or 0):.2f}" if yillik_deg is not None else "—", f"{'+' if (yillik_deg or 0) >= 0 else ''}%{(yillik_deg or 0):.2f}" if yillik_deg is not None else None)
 
         st.markdown("---")
         fig_line = px.line(
@@ -518,7 +542,7 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
         st.plotly_chart(fig_line, use_container_width=True)
 
         df_yoy = df_calc_full[[x_col, ana_seri]].copy()
-        df_yoy["Yıllık Değişim (%)"] = df_yoy[ana_seri].pct_change(periods=12) * 100
+        df_yoy["Yıllık Değişim (%)"] = df_yoy[ana_seri].pct_change(periods=yoy_lag) * 100
         df_yoy = df_yoy[df_yoy[x_col].astype(str).isin(df_calc[x_col].astype(str).tolist())].dropna(subset=["Yıllık Değişim (%)"])
         if not df_yoy.empty:
             fig_yoy = px.bar(
@@ -531,7 +555,7 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
             fig_yoy.update_layout(template="plotly_white", height=340, margin=dict(l=20, r=20, t=40, b=20))
             st.plotly_chart(fig_yoy, use_container_width=True)
 
-    # 81 İl / Bölge Yıllık Değişim Haritası (Tek Renk: Blues)
+    # 81 İl / Bölge Birleşik Yıllık Değişim Haritası (Tek Renk: Blues)
     st.markdown("---")
     try:
         tr_geo = load_turkey_geojson()
@@ -548,12 +572,12 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
             nc = norm_il(s_col)
             if nc in geo_norm_set:
                 s_val = sub_full[s_col].dropna()
-                if len(s_val) >= 13 and s_val.iloc[-13] > 0:
+                if len(s_val) >= yoy_idx and s_val.iloc[-yoy_idx] > 0:
                     rows_map.append({
                         "İl": s_col,
                         "Bölge/Kaynak": "İl Verisi",
                         "norm_name": nc,
-                        "Yıllık Değişim (%)": round(float((s_val.iloc[-1] - s_val.iloc[-13]) / s_val.iloc[-13] * 100), 1)
+                        "Yıllık Değişim (%)": round(float((s_val.iloc[-1] - s_val.iloc[-yoy_idx]) / s_val.iloc[-yoy_idx] * 100), 1)
                     })
                     eklenen_iller.add(nc)
 
@@ -563,8 +587,8 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
             col_m = match_col_for_bolge(b_kodu, seri_adaylari)
             if col_m is not None:
                 s_val = sub_full[col_m].dropna()
-                if len(s_val) >= 13 and s_val.iloc[-13] > 0:
-                    bolge_yoy_map[b_kodu] = round(float((s_val.iloc[-1] - s_val.iloc[-13]) / s_val.iloc[-13] * 100), 1)
+                if len(s_val) >= yoy_idx and s_val.iloc[-yoy_idx] > 0:
+                    bolge_yoy_map[b_kodu] = round(float((s_val.iloc[-1] - s_val.iloc[-yoy_idx]) / s_val.iloc[-yoy_idx] * 100), 1)
 
         for il_ad, b_kodu in IL_TO_BOLGE.items():
             nc = norm_il(il_ad)
@@ -576,6 +600,7 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
                     "Yıllık Değişim (%)": bolge_yoy_map[b_kodu]
                 })
                 eklenen_iller.add(nc)
+
         if rows_map:
             df_map = pd.DataFrame(rows_map)
             fig_map = px.choropleth(
@@ -796,11 +821,11 @@ elif rapor_grubu == "📈 Fiyat & Kira Endeksleri":
         "🏪 Ticari Fiyat Endeksi"
     ])
     with t_kfe:
-        render_index_module(df_kfe, kfe_num_cols, df_kfe, kfe_makro_cols, "Konut Fiyat Endeksi (KFE)", "kfe", "Nominal Endeks")
+        render_index_module(df_kfe, kfe_num_cols, df_kfe, kfe_makro_cols, "Konut Fiyat Endeksi (KFE)", "kfe", "Nominal Endeks", is_quarterly=False)
     with t_kira:
-        render_index_module(df_kira_end, kira_end_cols, df_kfe, kfe_makro_cols, "Konut Kira Endeksi", "kira_end", "Kira Endeksi")
+        render_index_module(df_kira_end, kira_end_cols, df_kfe, kfe_makro_cols, "Konut Kira Endeksi", "kira_end", "Kira Endeksi", is_quarterly=False)
     with t_ticari:
-        render_index_module(df_ticari_end, ticari_end_cols, df_kfe, kfe_makro_cols, "Ticari Gayrimenkul Fiyat Endeksi", "ticari_end", "Ticari Endeks")
+        render_index_module(df_ticari_end, ticari_end_cols, df_kfe, kfe_makro_cols, "Ticari Gayrimenkul Fiyat Endeksi", "ticari_end", "Ticari Endeks", is_quarterly=True)
 
 # ==========================================================
 # GRUP 3: BİRİM FİYAT, KİRA & AMORTİSMAN
@@ -813,9 +838,9 @@ else:
         "⏳ Kira Çarpanı & Amortisman (Yıl)"
     ])
     with t_bf:
-        render_index_module(df_birim_fiyat, birim_fiyat_cols, df_kfe, kfe_makro_cols, "Birim Fiyat (TL/m²)", "bf", "TL / m²")
+        render_index_module(df_birim_fiyat, birim_fiyat_cols, df_kfe, kfe_makro_cols, "Birim Fiyat (TL/m²)", "bf", "TL / m²", is_quarterly=False)
     with t_bk:
-        render_index_module(df_birim_kira, birim_kira_cols, df_kfe, kfe_makro_cols, "Birim Kira (TL/m²)", "bk", "TL / m²")
+        render_index_module(df_birim_kira, birim_kira_cols, df_kfe, kfe_makro_cols, "Birim Kira (TL/m²)", "bk", "TL / m²", is_quarterly=False)
     with t_amort:
         st.markdown("#### ⏳ Amortisman Süresi (Yıl) = Birim Fiyat ÷ (Birim Kira × 12)")
         ortak_iller = [c for c in birim_fiyat_cols if c in birim_kira_cols]
