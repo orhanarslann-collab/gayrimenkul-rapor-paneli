@@ -541,7 +541,9 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
         sub_full = df_calc_full.loc[:bitis_pos[-1]] if len(bitis_pos) > 0 else df_calc
 
         rows_map = []
-        # 1. Doğrudan İl adı eşleşmesi dene
+        eklenen_iller = set()
+
+        # 1. Doğrudan İl adı eşleşenleri (İstanbul, Ankara, İzmir vb.) ekle
         for s_col in seri_adaylari:
             nc = norm_il(s_col)
             if nc in geo_norm_set:
@@ -553,24 +555,27 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
                         "norm_name": nc,
                         "Yıllık Değişim (%)": round(float((s_val.iloc[-1] - s_val.iloc[-13]) / s_val.iloc[-13] * 100), 1)
                     })
-        # 2. İl adı yoksa Bölge kodu eşleşmesi dene
-        if not rows_map:
-            bolge_yoy_map = {}
-            for b_kodu in set(IL_TO_BOLGE.values()):
-                col_m = match_col_for_bolge(b_kodu, seri_adaylari)
-                if col_m is not None:
-                    s_val = sub_full[col_m].dropna()
-                    if len(s_val) >= 13 and s_val.iloc[-13] > 0:
-                        bolge_yoy_map[b_kodu] = round(float((s_val.iloc[-1] - s_val.iloc[-13]) / s_val.iloc[-13] * 100), 1)
-            for il_ad, b_kodu in IL_TO_BOLGE.items():
-                if b_kodu in bolge_yoy_map:
-                    rows_map.append({
-                        "İl": il_ad,
-                        "Bölge/Kaynak": b_kodu,
-                        "norm_name": norm_il(il_ad),
-                        "Yıllık Değişim (%)": bolge_yoy_map[b_kodu]
-                    })
+                    eklenen_iller.add(nc)
 
+        # 2. Kalan tüm illeri Bölge Kodu (IL_TO_BOLGE) eşleşmesinden doldur
+        bolge_yoy_map = {}
+        for b_kodu in set(IL_TO_BOLGE.values()):
+            col_m = match_col_for_bolge(b_kodu, seri_adaylari)
+            if col_m is not None:
+                s_val = sub_full[col_m].dropna()
+                if len(s_val) >= 13 and s_val.iloc[-13] > 0:
+                    bolge_yoy_map[b_kodu] = round(float((s_val.iloc[-1] - s_val.iloc[-13]) / s_val.iloc[-13] * 100), 1)
+
+        for il_ad, b_kodu in IL_TO_BOLGE.items():
+            nc = norm_il(il_ad)
+            if nc not in eklenen_iller and b_kodu in bolge_yoy_map:
+                rows_map.append({
+                    "İl": il_ad,
+                    "Bölge/Kaynak": b_kodu,
+                    "norm_name": nc,
+                    "Yıllık Değişim (%)": bolge_yoy_map[b_kodu]
+                })
+                eklenen_iller.add(nc)
         if rows_map:
             df_map = pd.DataFrame(rows_map)
             fig_map = px.choropleth(
