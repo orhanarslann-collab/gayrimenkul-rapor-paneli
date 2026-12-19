@@ -378,7 +378,7 @@ def plot_time_chart(df_full, df_curr, df_prev, value_col, gorunum_modu, secilen_
     fig.update_layout(template="plotly_white", height=height, margin=dict(l=20, r=20, t=40, b=20))
     return fig
 
-def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_prefix, birim_etiket="Endeks", is_quarterly=False):
+def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_prefix, birim_etiket="Endeks", is_quarterly=False, is_unit_price=False):
     """KFE, Kira Endeksi, Birim Fiyat/Kira ve Ticari Endeks için ortak analiz bileşeni."""
     st.markdown(f"#### {baslik}")
     if df_idx.empty or not num_cols:
@@ -449,9 +449,18 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
     makro_set = {c for c in [col_tufe, col_ito, col_kktc, col_usd, col_us_cpi, col_altin] if c != "Yok"}
     seri_adaylari = [c for c in num_cols if c not in makro_set] or num_cols
 
-    mod = st.radio(
-        "Hesaplama Bazı",
-        [
+    if is_unit_price:
+        mod_secenekleri = [
+            "Nominal (TL / m²)",
+            "Reel (TÜFE • Baz=100)",
+            "Reel (İTO TÜFE • Baz=100)",
+            "Reel (KKTC TÜFE 2010 • Baz=100)",
+            "Dolar (USD / m²)",
+            "Reel USD (US CPI • Baz=100)",
+            "Altın (gr Altın / m²)",
+        ]
+    else:
+        mod_secenekleri = [
             "Nominal (TL)",
             "Reel (TÜFE)",
             "Reel (İTO TÜFE)",
@@ -459,29 +468,50 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
             "Nominal (USD Bazlı)",
             "Reel (USD • US CPI)",
             "Altın (Gram Bazlı)",
-        ],
+        ]
+
+    mod = st.radio(
+        "Hesaplama Bazı",
+        mod_secenekleri,
         index=0,
         horizontal=True,
         key=f"{key_prefix}_mod"
     )
 
+    # Eksen ve birim etiketi belirle
+    if mod in ("Nominal (TL)", "Nominal (TL / m²)"):
+        y_birim = birim_etiket
+    elif mod == "Dolar (USD / m²)":
+        y_birim = "USD / m²"
+    elif mod == "Altın (gr Altın / m²)":
+        y_birim = "gr Altın / m²"
+    else:
+        y_birim = "Endeks (Baz = 100)"
+
     df_calc_full = merged.copy()
     for s_col in seri_adaylari:
         raw_s = merged[s_col].replace(0, np.nan)
-        if mod == "Nominal (TL)":
+        if mod in ("Nominal (TL)", "Nominal (TL / m²)"):
             df_calc_full[s_col] = raw_s
-        elif mod == "Reel (TÜFE)" and col_tufe != "Yok":
+        elif mod.startswith("Reel (TÜFE") and col_tufe != "Yok":
             df_calc_full[s_col] = rebase_100(raw_s / merged[col_tufe].replace(0, np.nan))
-        elif mod == "Reel (İTO TÜFE)" and col_ito != "Yok":
+        elif mod.startswith("Reel (İTO") and col_ito != "Yok":
             df_calc_full[s_col] = rebase_100(raw_s / merged[col_ito].replace(0, np.nan))
-        elif mod == "Reel (KKTC TÜFE 2010)" and col_kktc != "Yok":
+        elif mod.startswith("Reel (KKTC") and col_kktc != "Yok":
             df_calc_full[s_col] = rebase_100(raw_s / merged[col_kktc].replace(0, np.nan))
-        elif mod == "Nominal (USD Bazlı)" and col_usd != "Yok":
-            df_calc_full[s_col] = rebase_100(raw_s / merged[col_usd].replace(0, np.nan))
-        elif mod == "Reel (USD • US CPI)" and col_usd != "Yok" and col_us_cpi != "Yok":
-            df_calc_full[s_col] = rebase_100((raw_s / merged[col_usd].replace(0, np.nan)) / merged[col_us_cpi].replace(0, np.nan))
-        elif mod == "Altın (Gram Bazlı)" and col_altin != "Yok":
-            df_calc_full[s_col] = rebase_100(raw_s / merged[col_altin].replace(0, np.nan))
+        elif mod in ("Nominal (USD Bazlı)", "Dolar (USD / m²)") and col_usd != "Yok":
+            usd_val = raw_s / merged[col_usd].replace(0, np.nan)
+            # Birim fiyat/kira için doğrudan USD/m² göster, endeksler için Baz=100
+            df_calc_full[s_col] = usd_val if is_unit_price else rebase_100(usd_val)
+        elif mod.startswith("Reel (USD") or mod.startswith("Reel USD"):
+            if col_usd != "Yok" and col_us_cpi != "Yok":
+                df_calc_full[s_col] = rebase_100((raw_s / merged[col_usd].replace(0, np.nan)) / merged[col_us_cpi].replace(0, np.nan))
+            else:
+                df_calc_full[s_col] = np.nan
+        elif mod in ("Altın (Gram Bazlı)", "Altın (gr Altın / m²)") and col_altin != "Yok":
+            altin_val = raw_s / merged[col_altin].replace(0, np.nan)
+            # Birim fiyat/kira için doğrudan gr Altın/m² göster, endeksler için Baz=100
+            df_calc_full[s_col] = altin_val if is_unit_price else rebase_100(altin_val)
         else:
             df_calc_full[s_col] = np.nan
 
@@ -524,7 +554,7 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
 
             kc1, kc2, kc3 = st.columns(3)
             kc1.metric(
-                f"Güncel {ana_seri} — {mod} ({son_donem})",
+                f"Güncel {ana_seri} — {y_birim} ({son_donem})",
                 f"{son_deger:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
             )
             kc2.metric(deg_etiket, f"%{(donem_deg or 0):.2f}" if donem_deg is not None else "—", f"{'+' if (donem_deg or 0) >= 0 else ''}%{(donem_deg or 0):.2f}" if donem_deg is not None else None)
@@ -534,7 +564,7 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
         fig_line = px.line(
             df_calc, x=x_col, y=secilen_seriler,
             title=f"{baslik} — {mod}",
-            labels={"value": "Endeks (Baz = 100)" if mod != "Nominal (TL)" else birim_etiket, x_col: "Dönem", "variable": "Seri"},
+            labels={"value": y_birim, x_col: "Dönem", "variable": "Seri"},
             markers=True
         )
         fig_line.update_traces(connectgaps=False)
@@ -555,7 +585,7 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
             fig_yoy.update_layout(template="plotly_white", height=340, margin=dict(l=20, r=20, t=40, b=20))
             st.plotly_chart(fig_yoy, use_container_width=True)
 
-    # 81 İl / Bölge Birleşik Yıllık Değişim Haritası (Tek Renk: Blues)
+    # 81 İl / Bölge Birleşik Harita (Hem Yıllık Değişim Hem Birim Fiyat Gösterimi)
     st.markdown("---")
     try:
         tr_geo = load_turkey_geojson()
@@ -567,51 +597,85 @@ def render_index_module(df_idx, num_cols, makro_df, makro_cols, baslik, key_pref
         rows_map = []
         eklenen_iller = set()
 
-        # 1. Doğrudan İl adı eşleşenleri (İstanbul, Ankara, İzmir vb.) ekle
+        def calc_stats(series):
+            s_val = series.dropna()
+            if s_val.empty:
+                return np.nan, np.nan
+            guncel = round(float(s_val.iloc[-1]), 2)
+            yoy = round(float((s_val.iloc[-1] - s_val.iloc[-yoy_idx]) / s_val.iloc[-yoy_idx] * 100), 1) if (len(s_val) >= yoy_idx and s_val.iloc[-yoy_idx] > 0) else np.nan
+            return guncel, yoy
+
+        # 1. Doğrudan İl adı eşleşenleri ekle
         for s_col in seri_adaylari:
             nc = norm_il(s_col)
             if nc in geo_norm_set:
-                s_val = sub_full[s_col].dropna()
-                if len(s_val) >= yoy_idx and s_val.iloc[-yoy_idx] > 0:
+                guncel, yoy = calc_stats(sub_full[s_col])
+                if pd.notna(guncel) or pd.notna(yoy):
                     rows_map.append({
                         "İl": s_col,
                         "Bölge/Kaynak": "İl Verisi",
                         "norm_name": nc,
-                        "Yıllık Değişim (%)": round(float((s_val.iloc[-1] - s_val.iloc[-yoy_idx]) / s_val.iloc[-yoy_idx] * 100), 1)
+                        f"Güncel Değer ({y_birim})": guncel,
+                        "Yıllık Değişim (%)": yoy
                     })
                     eklenen_iller.add(nc)
 
-        # 2. Kalan tüm illeri Bölge Kodu (IL_TO_BOLGE) eşleşmesinden doldur
-        bolge_yoy_map = {}
+        # 2. Kalan tüm illeri Bölge Kodu eşleşmesinden doldur
+        bolge_stats_map = {}
         for b_kodu in set(IL_TO_BOLGE.values()):
             col_m = match_col_for_bolge(b_kodu, seri_adaylari)
             if col_m is not None:
-                s_val = sub_full[col_m].dropna()
-                if len(s_val) >= yoy_idx and s_val.iloc[-yoy_idx] > 0:
-                    bolge_yoy_map[b_kodu] = round(float((s_val.iloc[-1] - s_val.iloc[-yoy_idx]) / s_val.iloc[-yoy_idx] * 100), 1)
+                guncel, yoy = calc_stats(sub_full[col_m])
+                if pd.notna(guncel) or pd.notna(yoy):
+                    bolge_stats_map[b_kodu] = (guncel, yoy)
 
         for il_ad, b_kodu in IL_TO_BOLGE.items():
             nc = norm_il(il_ad)
-            if nc not in eklenen_iller and b_kodu in bolge_yoy_map:
+            if nc not in eklenen_iller and b_kodu in bolge_stats_map:
+                guncel, yoy = bolge_stats_map[b_kodu]
                 rows_map.append({
                     "İl": il_ad,
                     "Bölge/Kaynak": b_kodu,
                     "norm_name": nc,
-                    "Yıllık Değişim (%)": bolge_yoy_map[b_kodu]
+                    f"Güncel Değer ({y_birim})": guncel,
+                    "Yıllık Değişim (%)": yoy
                 })
                 eklenen_iller.add(nc)
 
         if rows_map:
             df_map = pd.DataFrame(rows_map)
+            guncel_col_name = f"Güncel Değer ({y_birim})"
+
+            if is_unit_price:
+                harita_mod = st.radio(
+                    "🗺️ Haritada Gösterilecek Veri",
+                    [f"Güncel Birim Değer ({y_birim})", "Yıllık Değişim (%)"],
+                    index=0,
+                    horizontal=True,
+                    key=f"{key_prefix}_map_mod"
+                )
+                color_col = guncel_col_name if harita_mod.startswith("Güncel") else "Yıllık Değişim (%)"
+                cbar_title = y_birim if harita_mod.startswith("Güncel") else "%"
+                map_title = f"81 İl {harita_mod} — {mod} ({bitis_donem})"
+            else:
+                color_col = "Yıllık Değişim (%)"
+                cbar_title = "%"
+                map_title = f"81 İl Yıllık % Değişim Haritası — {mod} ({bitis_donem})"
+
             fig_map = px.choropleth(
                 df_map, geojson=tr_geo, locations="norm_name", featureidkey="properties.norm_name",
-                color="Yıllık Değişim (%)", hover_name="İl",
-                hover_data={"norm_name": False, "Bölge/Kaynak": True, "Yıllık Değişim (%)": ":.1f"},
+                color=color_col, hover_name="İl",
+                hover_data={
+                    "norm_name": False,
+                    "Bölge/Kaynak": True,
+                    guncel_col_name: ":,.2f",
+                    "Yıllık Değişim (%)": ":.1f"
+                },
                 color_continuous_scale="Blues",
-                title=f"81 İl Yıllık % Değişim Haritası — {mod} ({bitis_donem})"
+                title=map_title
             )
             fig_map.update_geos(fitbounds="locations", visible=False)
-            fig_map.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=440, coloraxis_colorbar_title="%")
+            fig_map.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=440, coloraxis_colorbar_title=cbar_title)
             st.plotly_chart(fig_map, use_container_width=True)
     except Exception as e:
         st.warning(f"Harita yüklenemedi: {e}")
@@ -821,11 +885,11 @@ elif rapor_grubu == "📈 Fiyat & Kira Endeksleri":
         "🏪 Ticari Fiyat Endeksi"
     ])
     with t_kfe:
-        render_index_module(df_kfe, kfe_num_cols, df_kfe, kfe_makro_cols, "Konut Fiyat Endeksi (KFE)", "kfe", "Nominal Endeks", is_quarterly=False)
+        render_index_module(df_kfe, kfe_num_cols, df_kfe, kfe_makro_cols, "Konut Fiyat Endeksi (KFE)", "kfe", "Nominal Endeks", is_quarterly=False, is_unit_price=False)
     with t_kira:
-        render_index_module(df_kira_end, kira_end_cols, df_kfe, kfe_makro_cols, "Konut Kira Endeksi", "kira_end", "Kira Endeksi", is_quarterly=False)
+        render_index_module(df_kira_end, kira_end_cols, df_kfe, kfe_makro_cols, "Konut Kira Endeksi", "kira_end", "Kira Endeksi", is_quarterly=False, is_unit_price=False)
     with t_ticari:
-        render_index_module(df_ticari_end, ticari_end_cols, df_kfe, kfe_makro_cols, "Ticari Gayrimenkul Fiyat Endeksi", "ticari_end", "Ticari Endeks", is_quarterly=True)
+        render_index_module(df_ticari_end, ticari_end_cols, df_kfe, kfe_makro_cols, "Ticari Gayrimenkul Fiyat Endeksi", "ticari_end", "Ticari Endeks", is_quarterly=True, is_unit_price=False)
 
 # ==========================================================
 # GRUP 3: BİRİM FİYAT, KİRA & AMORTİSMAN
@@ -833,14 +897,14 @@ elif rapor_grubu == "📈 Fiyat & Kira Endeksleri":
 else:
     st.subheader("🏢 Birim Fiyat (TL/m²), Birim Kira & Amortisman Analizi")
     t_bf, t_bk, t_amort = st.tabs([
-        "💵 Birim Fiyat (TL/m²)",
-        "🏠 Birim Kira (TL/m²)",
+        "💵 Birim Fiyat (m²)",
+        "🏠 Birim Kira (m²)",
         "⏳ Kira Çarpanı & Amortisman (Yıl)"
     ])
     with t_bf:
-        render_index_module(df_birim_fiyat, birim_fiyat_cols, df_kfe, kfe_makro_cols, "Birim Fiyat (TL/m²)", "bf", "TL / m²", is_quarterly=False)
+        render_index_module(df_birim_fiyat, birim_fiyat_cols, df_kfe, kfe_makro_cols, "Birim Fiyat (m²)", "bf", "TL / m²", is_quarterly=True, is_unit_price=True)
     with t_bk:
-        render_index_module(df_birim_kira, birim_kira_cols, df_kfe, kfe_makro_cols, "Birim Kira (TL/m²)", "bk", "TL / m²", is_quarterly=False)
+        render_index_module(df_birim_kira, birim_kira_cols, df_kfe, kfe_makro_cols, "Birim Kira (m²)", "bk", "TL / m²", is_quarterly=True, is_unit_price=True)
     with t_amort:
         st.markdown("#### ⏳ Amortisman Süresi (Yıl) = Birim Fiyat ÷ (Birim Kira × 12)")
         ortak_iller = [c for c in birim_fiyat_cols if c in birim_kira_cols]
