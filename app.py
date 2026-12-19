@@ -907,7 +907,13 @@ else:
         render_index_module(df_birim_kira, birim_kira_cols, df_kfe, kfe_makro_cols, "Birim Kira (m²)", "bk", "TL / m²", is_quarterly=True, is_unit_price=True)
     with t_amort:
         st.markdown("#### ⏳ Amortisman Süresi (Yıl) = Birim Fiyat ÷ (Birim Kira × 12)")
-        ortak_iller = [c for c in birim_fiyat_cols if c in birim_kira_cols]
+        makro_anahtarlar = ["usd", "dolar", "altin", "gold", "gr/tl", "tufe", "ito", "kktc", "cpi", "euro", "eur", "kur"]
+        ortak_iller = [
+            c for c in birim_fiyat_cols
+            if c in birim_kira_cols
+            and c not in kfe_makro_cols
+            and not any(k in c.translate(TR_MAP_REPLACE).lower() for k in makro_anahtarlar)
+        ]
         if df_birim_fiyat.empty or df_birim_kira.empty or not ortak_iller:
             st.info("Birim Fiyat ve Birim Kira tablolarında ortak dönem/il sütunu bulunduğunda amortisman hesaplanır.")
         else:
